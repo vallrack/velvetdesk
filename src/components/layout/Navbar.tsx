@@ -15,6 +15,7 @@ import {
   Lock,
   Clock,
   X,
+  ExternalLink,
 } from 'lucide-react';
 import { ChannelIntegration, AppNotification, PlatformId } from '../../types';
 import { PlatformBadge } from '../common/PlatformBadge';
@@ -263,6 +264,19 @@ export const Navbar: React.FC<NavbarProps> = ({
             </div>
           )}
         </div>
+
+        {/* Live Fan Portal Direct Link (test OnlyFans / Fansly / VIPWeb without KYC) */}
+        <a
+          href="/fan-demo?platform=onlyfans"
+          target="_blank"
+          rel="noreferrer"
+          className="px-2.5 sm:px-3 py-2 rounded-xl bg-sky-950/60 hover:bg-sky-900/60 border border-sky-500/40 text-sky-300 hover:text-white font-semibold text-xs flex items-center gap-1.5 transition-all"
+          title="Abrir App Web de Fan en vivo (prueba chat ida y vuelta, notas de voz y compras PPV en OnlyFans/Fansly)"
+        >
+          <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+          <span className="hidden md:inline">Portal Fan en Vivo</span>
+          <span className="md:hidden text-[11px]">Fan App</span>
+        </a>
 
         {/* Simulate Incoming Message Button */}
         <button

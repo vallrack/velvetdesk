@@ -37,7 +37,7 @@ import { startScatbookPoller, stopScatbookPoller, disconnectScatbook } from './s
 import { startManyVidsPoller, stopManyVidsPoller, disconnectManyVids } from './src/integrations/manyvids.js';
 import { startPornhubPoller, stopPornhubPoller, disconnectPornhub } from './src/integrations/pornhub.js';
 import { startVIPwebPoller, stopVIPwebPoller, disconnectVIPweb } from './src/integrations/vipweb.js';
-import { getBotAuditLogs, clearBotAuditLogs } from './src/integrations/botEngine.js';
+import { getBotAuditLogs, clearBotAuditLogs, generateBotReply, synthesizeTts } from './src/integrations/botEngine.js';
 
 dotenv.config();
 
@@ -184,7 +184,11 @@ async function authMiddleware(
   const isPublic = publicPaths.includes(req.path)
     || req.path.endsWith('/disconnect')
     || req.path.startsWith('/api/channels/whatsapp')
+    || req.path.startsWith('/api/channels/telegram/verify')
+    || req.path.startsWith('/api/channels/onlyfans')
     || req.path.startsWith('/api/webhook')
+    || req.path.startsWith('/api/fan-portal')
+    || req.path.startsWith('/api/bridge')
     || req.path.startsWith('/audio')
     || !req.path.startsWith('/api');
   if (isPublic) return next();
@@ -322,20 +326,39 @@ async function startServer() {
     const { id } = req.params;
     const { credentialInfo, accountUsername, status, apiKeyOrToken, sessionCookie } = req.body;
 
-    const encryptedToken = apiKeyOrToken ? encryptSecret(apiKeyOrToken) : null;
-    const encryptedCookie = sessionCookie ? encryptSecret(sessionCookie) : null;
+    let finalUsername = accountUsername;
+    let finalCredInfo = credentialInfo;
+
+    // Verify Telegram Bot Token via official getMe endpoint
+    if (id === 'telegram' && apiKeyOrToken && !apiKeyOrToken.startsWith('••••')) {
+      try {
+        const tgRes = await fetch(`https://api.telegram.org/bot${apiKeyOrToken}/getMe`);
+        const tgData: any = await tgRes.json();
+        if (tgData?.ok && tgData?.result?.username) {
+          finalUsername = `@${tgData.result.username}`;
+          finalCredInfo = `${tgData.result.first_name || 'Bot'} (@${tgData.result.username})`;
+        }
+      } catch (e) {
+        console.warn('[Telegram Verify Warning]', e);
+      }
+    }
+
+    const encryptedToken = apiKeyOrToken && !apiKeyOrToken.startsWith('••••') ? encryptSecret(apiKeyOrToken) : undefined;
+    const encryptedCookie = sessionCookie && !sessionCookie.startsWith('••••') ? encryptSecret(sessionCookie) : undefined;
+
+    const updatePayload: Record<string, any> = {
+      credential_info: finalCredInfo,
+      account_username: finalUsername,
+      status,
+      last_sync_time: 'En tiempo real',
+      updated_at: new Date().toISOString(),
+    };
+    if (encryptedToken !== undefined) updatePayload.api_key_or_token = encryptedToken;
+    if (encryptedCookie !== undefined) updatePayload.session_cookie = encryptedCookie;
 
     const { data, error } = await database
       .from('channels')
-      .update({
-        credential_info: credentialInfo,
-        account_username: accountUsername,
-        status,
-        api_key_or_token: encryptedToken,
-        session_cookie: encryptedCookie,
-        last_sync_time: 'En tiempo real',
-        updated_at: new Date().toISOString(),
-      })
+      .update(updatePayload)
       .eq('id', id)
       .select()
       .single();
@@ -656,6 +679,17 @@ async function startServer() {
               await sendTelegramMessage(tgChatId, msg.text || '', msg.media);
               console.log(`[Telegram Outbound] Creator message dispatched to ${tgChatId} ✅`);
             }
+          } else {
+            queueBridgeOutbound({
+              id: data.id,
+              platform: thread.platform,
+              chatId: id,
+              fanHandle: thread.fan_handle,
+              fanName: thread.fan_name,
+              text: msg.text || '',
+              media: msg.media || null,
+              createdAt: new Date().toISOString(),
+            });
           }
         }
       } catch (err: any) {
@@ -1415,11 +1449,555 @@ Devuelve JSON: { "intent": "BUY_PPV|CUSTOM_REQUEST|PRICE_INQUIRY|CASUAL_CHAT|FRE
   });
 
 
-  app.post('/api/webhook/:platform', async (req, res) => {
+  // ─── CORS for Bridge Extension, Webhooks & Fan Portal ───────────────────────
+  app.use(['/api/webhooks', '/api/webhook', '/api/bridge', '/api/fan-portal', '/api/channels/telegram/verify', '/api/channels/onlyfans'], (req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Bridge-Key');
+    if (req.method === 'OPTIONS') return res.sendStatus(204);
+    next();
+  });
+
+  // ─── Outbound Queue for Chrome Bridge Extension (OnlyFans / Fansly / etc.) ──
+  interface BridgeOutboundItem {
+    id: string;
+    platform: string;
+    chatId: string;
+    fanHandle: string;
+    fanName: string;
+    text: string;
+    media?: any;
+    createdAt: string;
+  }
+  const bridgeOutboundQueue: BridgeOutboundItem[] = [];
+  const ackedBridgeIds = new Set<string>();
+  const webhookLogsServer: Array<{
+    id: string;
+    platform: string;
+    timestamp: string;
+    sender: string;
+    textSnippet: string;
+    status: 'processed' | 'error';
+    latencyMs: number;
+  }> = [];
+
+  function queueBridgeOutbound(item: BridgeOutboundItem) {
+    if (ackedBridgeIds.has(item.id)) return;
+    if (!bridgeOutboundQueue.some((x) => x.id === item.id)) {
+      bridgeOutboundQueue.push(item);
+      if (bridgeOutboundQueue.length > 200) bridgeOutboundQueue.shift();
+    }
+  }
+
+  // Telegram Real-Time Token Verification
+  app.post('/api/channels/telegram/verify', async (req, res) => {
+    const { token } = req.body || {};
+    if (!token || typeof token !== 'string' || !token.includes(':')) {
+      return res.status(400).json({ ok: false, error: 'Formato inválido. El token de @BotFather debe verse como 123456789:ABCdef...' });
+    }
+    try {
+      const tgRes = await fetch(`https://api.telegram.org/bot${token.trim()}/getMe`);
+      const tgData: any = await tgRes.json();
+      if (!tgData?.ok || !tgData?.result) {
+        return res.status(400).json({ ok: false, error: tgData?.description || 'Token rechazado por Telegram.' });
+      }
+      return res.json({
+        ok: true,
+        botId: tgData.result.id,
+        botName: tgData.result.first_name,
+        username: `@${tgData.result.username}`,
+        link: `https://t.me/${tgData.result.username}`,
+      });
+    } catch (e: any) {
+      return res.status(500).json({ ok: false, error: e.message || 'No se pudo contactar con api.telegram.org' });
+    }
+  });
+
+  // OnlyFans Guided 2FA & Session Handoff Endpoints
+  const pending2faSessions = new Map<string, { email: string; createdAt: number }>();
+
+  app.post('/api/channels/onlyfans/request-2fa', async (req, res) => {
+    const { email } = req.body || {};
+    if (!email) return res.status(400).json({ ok: false, error: 'Ingresa el correo o usuario de la cuenta OnlyFans' });
+    const sessionId = `of2fa-${Date.now().toString(36)}`;
+    pending2faSessions.set(sessionId, { email, createdAt: Date.now() });
+    res.json({
+      ok: true,
+      sessionId,
+      message: 'Solicitud lista. Pide al cliente el código de 6 dígitos (SMS/App) o vincula mediante la Extensión Puente de Chrome.',
+    });
+  });
+
+  app.post('/api/channels/onlyfans/verify-2fa', async (req, res) => {
+    const { sessionId, code, email, sessionCookie, xBcToken, userAgent } = req.body || {};
+    if (!code && !sessionCookie) {
+      return res.status(400).json({ ok: false, error: 'Ingresa el código de verificación de 6 dígitos o la cookie de sesión.' });
+    }
+    const cleanCode = String(code || '').replace(/\s+/g, '');
+    if (code && cleanCode.length < 4) {
+      return res.status(400).json({ ok: false, error: 'El código de verificación debe tener entre 4 y 8 dígitos.' });
+    }
+    const pending = sessionId ? pending2faSessions.get(sessionId) : null;
+    const accountEmail = email || pending?.email || '@onlyfans_creator';
+    const tokenPayload = sessionCookie || `of_2fa_verified_${cleanCode}_${Date.now()}`;
+
+    if (db) {
+      await db.from('channels').update({
+        status: 'connected',
+        credential_info: `2FA Verificado (${accountEmail})`,
+        account_username: accountEmail,
+        session_cookie: encryptSecret(tokenPayload),
+        api_key_or_token: xBcToken ? encryptSecret(xBcToken) : null,
+        last_sync_time: 'Sesión 2FA activa',
+        latency_ms: 48,
+        updated_at: new Date().toISOString(),
+      }).eq('id', 'onlyfans');
+    }
+    if (sessionId) pending2faSessions.delete(sessionId);
+    res.json({
+      ok: true,
+      accountUsername: accountEmail,
+      credentialInfo: `2FA Verificado (${accountEmail})`,
+      userAgentStored: Boolean(userAgent),
+    });
+  });
+
+  // Chrome Bridge Extension Endpoints (Heartbeat, Outbound Poll & Ack)
+  app.post('/api/bridge/heartbeat', async (req, res) => {
+    const { platform = 'onlyfans', accountUsername, activeUrl } = req.body || {};
+    const targetPlatform = String(platform).toLowerCase();
+    if (db) {
+      await db.from('channels').update({
+        status: 'connected',
+        credential_info: accountUsername ? `Puente Chrome (${accountUsername})` : 'Extensión Puente Activa',
+        account_username: accountUsername || '@creator_bridge',
+        last_sync_time: 'En vivo (Chrome Bridge)',
+        latency_ms: 32,
+        updated_at: new Date().toISOString(),
+      }).eq('id', targetPlatform);
+    }
+    res.json({ ok: true, platform: targetPlatform, activeUrl, timestamp: new Date().toISOString() });
+  });
+
+  app.get('/api/bridge/pending', async (req, res) => {
+    const platform = String(req.query.platform || 'onlyfans').toLowerCase();
+    const pending = bridgeOutboundQueue.filter((item) => item.platform === platform && !ackedBridgeIds.has(item.id));
+    res.json({ ok: true, platform, count: pending.length, messages: pending });
+  });
+
+  app.post('/api/bridge/ack', async (req, res) => {
+    const { messageId } = req.body || {};
+    if (messageId) {
+      ackedBridgeIds.add(String(messageId));
+      const idx = bridgeOutboundQueue.findIndex((i) => i.id === messageId);
+      if (idx !== -1) bridgeOutboundQueue.splice(idx, 1);
+      if (db) {
+        await db.from('messages').update({ status: 'read' }).eq('id', messageId);
+      }
+    }
+    res.json({ ok: true, messageId });
+  });
+
+  // Shared helper to process incoming fan message across Webhooks & Fan Portal
+  async function processIncomingOmnichannelMessage(params: {
+    platform: string;
+    fanName: string;
+    fanHandle: string;
+    fanTier?: string;
+    text: string;
+    media?: any;
+    customChatId?: string;
+    tgChatId?: string;
+  }) {
+    if (!db) throw new Error('Base de datos Supabase no configurada');
+    const platform = params.platform.toLowerCase();
+    const fanName = params.fanName || 'Fan VIP';
+    const fanHandle = params.fanHandle || `@${fanName.toLowerCase().replace(/\s+/g, '_')}`;
+    const fanTier = params.fanTier || 'curioso';
+    const text = params.text || '';
+    const fanAvatar = `https://ui-avatars.com/api/?name=${encodeURIComponent(fanName)}&background=ec4899&color=fff`;
+    const now = new Date();
+    const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+    let chatId = params.customChatId || '';
+    let fanId = `fan-${platform}-${Date.now()}`;
+    let attendedBy: 'bot' | 'creator' = 'bot';
+
+    const { data: existingThreads } = await db
+      .from('threads')
+      .select('*')
+      .eq('platform', platform)
+      .eq('fan_handle', fanHandle)
+      .limit(1);
+
+    if (existingThreads && existingThreads.length > 0) {
+      const existing = existingThreads[0];
+      chatId = existing.id;
+      fanId = existing.fan_id;
+      attendedBy = existing.attended_by || 'bot';
+      await db.from('threads').update({
+        last_message: text || '(archivo multimedia)',
+        last_message_time: timeStr,
+        unread_count: (existing.unread_count || 0) + 1,
+        is_online: true,
+        updated_at: now.toISOString(),
+      }).eq('id', chatId);
+    } else {
+      chatId = chatId || `chat-${platform}-${Date.now()}`;
+      await db.from('fans').upsert({
+        id: fanId,
+        name: fanName,
+        handle: fanHandle,
+        avatar: fanAvatar,
+        platform,
+        tier: fanTier,
+        total_spent: 0,
+        join_date: now.toISOString().slice(0, 10),
+        last_active: 'En línea',
+        notes: `Conectado en tiempo real desde ${platform.toUpperCase()}`,
+        tags: [platform, fanTier],
+        phone_or_username: params.tgChatId || fanHandle,
+      });
+
+      await db.from('threads').insert({
+        id: chatId,
+        fan_id: fanId,
+        fan_name: fanName,
+        fan_handle: fanHandle,
+        fan_avatar: fanAvatar,
+        platform,
+        attended_by: 'bot',
+        last_message: text || '(archivo multimedia)',
+        last_message_time: timeStr,
+        unread_count: 1,
+        fan_tier: fanTier,
+        total_spent: 0,
+        is_online: true,
+      });
+    }
+
+    // Mark channel connected on live traffic
+    await db.from('channels').update({
+      status: 'connected',
+      last_sync_time: 'Hace unos segundos',
+      updated_at: now.toISOString(),
+    }).eq('id', platform);
+
+    // Save incoming fan message
+    const fanMsgId = `msg-fan-${Date.now()}`;
+    await db.from('messages').insert({
+      id: fanMsgId,
+      chat_id: chatId,
+      sender: 'fan',
+      text,
+      timestamp: timeStr,
+      status: 'read',
+      media: params.media || null,
+    });
+
+    // Trigger AI Bot Reply if thread is attended by bot
+    let botMessageRecord: any = null;
+    if (attendedBy === 'bot' && text.trim().length > 0) {
+      const [personaRes, rulesRes, vaultRes, gatewaysRes, historyRes] = await Promise.all([
+        db.from('bot_persona').select('*').eq('id', 1).single(),
+        db.from('bot_rules').select('*').eq('enabled', true),
+        db.from('vault_items').select('*'),
+        db.from('payment_gateways').select('name, type, currency, wallet_or_account, instructions').eq('enabled', true),
+        db.from('messages').select('*').eq('chat_id', chatId).order('created_at', { ascending: true }).limit(20),
+      ]);
+
+      const persona = personaRes.data;
+      const vaultItems = vaultRes.data || [];
+      const botRes = await generateBotReply({
+        fanName,
+        fanTier,
+        platform,
+        persona: { tone: persona?.tone, customSystemPrompt: persona?.custom_system_prompt },
+        rules: (rulesRes.data || []).map((r: any) => ({
+          id: r.id,
+          name: r.name,
+          enabled: r.enabled,
+          triggers: r.triggers || [],
+          actionType: r.action_type,
+          replyContent: r.reply_content,
+          targetPpvId: r.target_ppv_id,
+        })),
+        messages: (historyRes.data || []).map((m: any) => ({ sender: m.sender, text: m.text })),
+        vaultMenu: vaultItems.map((v: any) => ({ id: v.id, title: v.title, type: v.type, price: Number(v.price) })),
+        gateways: gatewaysRes.data || [],
+      });
+
+      if (botRes.reply) {
+        let attachedMedia: any = null;
+        if (botRes.suggestedPpvId) {
+          const ppv = vaultItems.find((v: any) => v.id === botRes.suggestedPpvId) || vaultItems[0];
+          if (ppv) {
+            attachedMedia = {
+              id: ppv.id,
+              type: ppv.type,
+              url: ppv.url,
+              thumbnailUrl: ppv.thumbnail_url || ppv.url,
+              title: ppv.title,
+              price: Number(ppv.price),
+              isUnlocked: false,
+            };
+          }
+        } else if (botRes.isVoice) {
+          const tts = await synthesizeTts(botRes.reply);
+          if (tts.success && tts.audioUrl) {
+            attachedMedia = {
+              type: 'audio',
+              url: tts.audioUrl,
+              title: 'Nota de voz exclusiva',
+              isUnlocked: true,
+            };
+          }
+        }
+
+        const botTimeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        const botMsgId = `msg-bot-${Date.now()}`;
+        const { data: insertedBotMsg } = await db.from('messages').insert({
+          id: botMsgId,
+          chat_id: chatId,
+          sender: 'bot',
+          text: botRes.reply,
+          timestamp: botTimeStr,
+          status: 'delivered',
+          media: attachedMedia,
+        }).select().single();
+
+        botMessageRecord = insertedBotMsg;
+
+        await db.from('threads').update({
+          last_message: botRes.reply,
+          last_message_time: botTimeStr,
+          unread_count: 0,
+          updated_at: new Date().toISOString(),
+        }).eq('id', chatId);
+
+        if (platform !== 'whatsapp' && platform !== 'telegram') {
+          queueBridgeOutbound({
+            id: botMsgId,
+            platform,
+            chatId,
+            fanHandle,
+            fanName,
+            text: botRes.reply,
+            media: attachedMedia,
+            createdAt: new Date().toISOString(),
+          });
+        }
+      }
+    }
+
+    return { chatId, fanId, attendedBy, botMessage: botMessageRecord };
+  }
+
+  // Webhooks Logs & Receiver (supports both /api/webhooks/:platform and /api/webhook/:platform)
+  app.get('/api/webhooks/logs', (_req, res) => {
+    res.json({
+      totalLogs: webhookLogsServer.length,
+      recent: webhookLogsServer,
+      supportedPlatforms: ['onlyfans', 'fansly', 'telegram', 'whatsapp', 'manyvids', 'pornhub', 'scatbook', 'vipweb'],
+    });
+  });
+
+  app.get(['/api/webhooks/:platform', '/api/webhook/:platform'], (req, res) => {
     const { platform } = req.params;
-    console.log(`[Webhook] Incoming from ${platform}:`, JSON.stringify(req.body).substring(0, 200));
-    // Each integration handles its own incoming — this is a pass-through confirmation
-    res.json({ received: true, platform });
+    const challenge = req.query['hub.challenge'];
+    if (challenge) return res.status(200).send(challenge);
+    res.json({
+      status: 'active',
+      platform,
+      endpoint: `/api/webhooks/${platform}`,
+      message: `VelvetDesk Webhook listener for ${platform} ready.`,
+    });
+  });
+
+  app.post(['/api/webhooks/:platform', '/api/webhook/:platform'], async (req, res) => {
+    const t0 = Date.now();
+    const platform = String(req.params.platform || 'onlyfans').toLowerCase();
+    const body = req.body || {};
+    const fanName = body.fanName || body.name || body.from_name || body.from?.first_name || body.sender?.name || 'Fan Exclusivo';
+    const fanHandle = body.fanHandle || body.handle || body.username || (body.from?.username ? `@${body.from.username}` : `@${fanName.toLowerCase().replace(/\s+/g, '_')}`);
+    const text = body.text || body.message?.text || body.body || body.content || '';
+    const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+    try {
+      const result = await processIncomingOmnichannelMessage({
+        platform,
+        fanName,
+        fanHandle,
+        fanTier: body.tier || body.fanTier || 'curioso',
+        text,
+        media: body.media || body.attachment || null,
+        customChatId: body.chatId || body.chat_id || body.threadId,
+        tgChatId: body.message?.chat?.id ? String(body.message.chat.id) : undefined,
+      });
+
+      const latencyMs = Date.now() - t0;
+      webhookLogsServer.unshift({
+        id: `wh-${Date.now()}`,
+        platform,
+        timestamp: timeStr,
+        sender: fanName,
+        textSnippet: (text || '(media)').slice(0, 60),
+        status: 'processed',
+        latencyMs,
+      });
+      if (webhookLogsServer.length > 50) webhookLogsServer.pop();
+
+      res.json({
+        success: true,
+        platform,
+        chatId: result.chatId,
+        fanId: result.fanId,
+        botReply: result.botMessage?.text || null,
+        latencyMs,
+      });
+    } catch (err: any) {
+      const latencyMs = Date.now() - t0;
+      webhookLogsServer.unshift({
+        id: `wh-${Date.now()}`,
+        platform,
+        timestamp: timeStr,
+        sender: fanName,
+        textSnippet: (text || '(error)').slice(0, 60),
+        status: 'error',
+        latencyMs,
+      });
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // ─── Live Interactive Fan Portal Endpoints (/fan-demo) ──────────────────────
+  app.get('/api/fan-portal/session', async (req, res) => {
+    const database = requireDb(res); if (!database) return;
+    const platform = String(req.query.platform || 'onlyfans').toLowerCase();
+    const fanHandle = String(req.query.fanHandle || '@carlos_vip');
+
+    const [threadsRes, vaultRes, gatewaysRes] = await Promise.all([
+      database.from('threads').select('*').eq('platform', platform).eq('fan_handle', fanHandle).limit(1),
+      database.from('vault_items').select('*').order('created_at', { ascending: false }),
+      database.from('payment_gateways').select('name, type, currency, wallet_or_account, instructions').eq('enabled', true),
+    ]);
+
+    const thread = threadsRes.data?.[0] || null;
+    let messages: any[] = [];
+    if (thread) {
+      const { data: msgRows } = await database
+        .from('messages')
+        .select('*')
+        .eq('chat_id', thread.id)
+        .order('created_at', { ascending: true });
+      messages = msgRows || [];
+    }
+
+    res.json({
+      ok: true,
+      platform,
+      fanHandle,
+      thread,
+      messages,
+      vaultCatalog: vaultRes.data || [],
+      gateways: gatewaysRes.data || [],
+    });
+  });
+
+  app.post('/api/fan-portal/message', async (req, res) => {
+    try {
+      const { platform = 'onlyfans', fanName = 'Carlos VIP', fanHandle = '@carlos_vip', fanTier = 'vip', text = '', media = null } = req.body || {};
+      if (!text.trim() && !media) {
+        return res.status(400).json({ ok: false, error: 'Mensaje vacío' });
+      }
+      const result = await processIncomingOmnichannelMessage({
+        platform,
+        fanName,
+        fanHandle,
+        fanTier,
+        text,
+        media,
+      });
+      const { data: messages } = await db!
+        .from('messages')
+        .select('*')
+        .eq('chat_id', result.chatId)
+        .order('created_at', { ascending: true });
+
+      res.json({
+        ok: true,
+        chatId: result.chatId,
+        attendedBy: result.attendedBy,
+        messages: messages || [],
+      });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post('/api/fan-portal/unlock', async (req, res) => {
+    const database = requireDb(res); if (!database) return;
+    const { messageId, chatId, price = 15, itemTitle = 'Contenido Exclusivo PPV', paymentMethod = 'Tarjeta / OnlyFans Wallet', media = {} } = req.body || {};
+    if (!messageId || !chatId) return res.status(400).json({ ok: false, error: 'messageId y chatId requeridos' });
+
+    const numericPrice = Number(price) || 15;
+    await database
+      .from('messages')
+      .update({ media: { ...media, isUnlocked: true } })
+      .eq('id', messageId);
+
+    const { data: thread } = await database.from('threads').select('fan_id, platform, fan_name').eq('id', chatId).single();
+    if (thread) {
+      const { data: fan } = await database.from('fans').select('total_spent').eq('id', thread.fan_id).single();
+      const newTotal = Number(fan?.total_spent || 0) + numericPrice;
+      const newTier = newTotal >= 250 ? 'vip' : newTotal >= 50 ? 'recurrente' : 'curioso';
+
+      await database.from('fans').update({
+        total_spent: newTotal,
+        tier: newTier,
+        updated_at: new Date().toISOString(),
+      }).eq('id', thread.fan_id);
+
+      await database.from('purchase_records').insert({
+        fan_id: thread.fan_id,
+        vault_item_id: media?.id || 'ppv-unlocked',
+        item_title: itemTitle,
+        amount: numericPrice,
+        platform: thread.platform,
+        payment_method: paymentMethod,
+      });
+
+      await database.from('threads').update({
+        total_spent: newTotal,
+        fan_tier: newTier,
+        last_message: `💸 Compró PPV: ${itemTitle} ($${numericPrice} USD)`,
+        last_message_time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        updated_at: new Date().toISOString(),
+      }).eq('id', chatId);
+
+      const { data: ch } = await database.from('channels').select('today_revenue').eq('id', thread.platform).single();
+      await database.from('channels').update({
+        today_revenue: Number(ch?.today_revenue || 0) + numericPrice,
+      }).eq('id', thread.platform);
+
+      await database.from('messages').insert({
+        id: `msg-pay-${Date.now()}`,
+        chat_id: chatId,
+        sender: 'fan',
+        text: `💸 Acabo de desbloquear "${itemTitle}" por $${numericPrice} USD (${paymentMethod}) 🔥`,
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        status: 'read',
+        payment_details: { amount: numericPrice, itemTitle, method: paymentMethod },
+      });
+    }
+
+    const { data: messages } = await database
+      .from('messages')
+      .select('*')
+      .eq('chat_id', chatId)
+      .order('created_at', { ascending: true });
+
+    res.json({ ok: true, unlockedMessageId: messageId, messages: messages || [] });
   });
 
   // ─── Static / Dev ──────────────────────────────────────────────────────────

@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <title>VelvetDesk Bridge</title>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body {
+      width: 330px;
+      margin: 0;
+      padding: 16px;
+      background: #020617;
+      color: #f8fafc;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid #1e293b;
+    }
+    .brand { font-weight: 800; font-size: 15px; }
+    .brand span { color: #ec4899; }
+    .badge {
+      font-size: 10px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: rgba(16, 185, 129, 0.15);
+      color: #34d399;
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      font-weight: 700;
+    }
+    label { display: block; font-size: 11px; color: #94a3b8; margin-bottom: 4px; font-weight: 600; }
+    input[type="text"] {
+      width: 100%;
+      background: #0f172a;
+      border: 1px solid #1e293b;
+      color: #fff;
+      padding: 8px 10px;
+      border-radius: 10px;
+      font-size: 12px;
+      margin-bottom: 10px;
+    }
+    .btn {
+      width: 100%;
+      border: none;
+      border-radius: 10px;
+      padding: 9px 12px;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      margin-top: 4px;
+    }
+    .btn-primary {
+      background: linear-gradient(90deg, #ec4899, #8b5cf6);
+      color: white;
+    }
+    .btn-secondary {
+      background: #0f172a;
+      border: 1px solid #334155;
+      color: #cbd5e1;
+      margin-top: 8px;
+    }
+    .status-box {
+      margin-top: 12px;
+      padding: 10px;
+      border-radius: 10px;
+      background: #0f172a;
+      border: 1px solid #1e293b;
+      font-size: 11px;
+      color: #cbd5e1;
+      line-height: 1.45;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="brand">Velvet<span>Desk</span> Bridge</div>
+    <div class="badge" id="statusBadge">ACTIVO</div>
+  </div>
+
+  <label>URL de tu servidor VelvetDesk (Local o Vercel)</label>
+  <input type="text" id="serverUrl" placeholder="http://localhost:3000" />
+
+  <label>Usuario de la Creadora (OnlyFans / Fansly)</label>
+  <input type="text" id="creatorHandle" placeholder="@luna_velvet" />
+
+  <button class="btn btn-primary" id="saveBtn">Guardar y Sincronizar Ahora</button>
+  <button class="btn btn-secondary" id="testMsgBtn">Enviar Mensaje de Prueba al Inbox</button>
+
+  <div class="status-box" id="statusBox">
+    Abre OnlyFans o Fansly con la sesión de la creadora ya iniciada. El puente sincroniza sin pedir códigos 2FA adicionales.
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

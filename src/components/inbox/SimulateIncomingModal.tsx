@@ -102,6 +102,22 @@ export const SimulateIncomingModal: React.FC<SimulateIncomingModalProps> = ({
         </div>
 
         <form onSubmit={handleSubmit} className="p-4 sm:p-6 space-y-3.5 sm:space-y-4 overflow-y-auto">
+          {/* Banner to open full interactive two-way Fan Portal */}
+          <div className="p-3 rounded-xl bg-sky-950/35 border border-sky-500/30 flex items-center justify-between gap-2">
+            <div className="text-[11px] text-slate-200">
+              <strong className="text-sky-300 block">¿Quieres chatear de ida y vuelta como un fan real?</strong>
+              Abre el Portal de Fan en otra pestaña o en tu celular (OnlyFans, Fansly, VIPweb, etc.).
+            </div>
+            <a
+              href={`/fan-demo?platform=${platform}`}
+              target="_blank"
+              rel="noreferrer"
+              className="shrink-0 px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold whitespace-nowrap"
+            >
+              Abrir Portal Fan ↗
+            </a>
+          </div>
+
           {/* Platform selection */}
           <div>
             <label className="block text-xs font-medium text-slate-300 mb-1.5">

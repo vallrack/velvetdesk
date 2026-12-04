@@ -76,6 +76,19 @@ export const ChannelAuthModal: React.FC<ChannelAuthModalProps> = ({
   const [verifiedSuccess, setVerifiedSuccess] = useState(false);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
 
+  // Telegram live verification states
+  const [tgCheckLoading, setTgCheckLoading] = useState(false);
+  const [tgVerifiedBot, setTgVerifiedBot] = useState<{ username: string; botName: string; link: string } | null>(null);
+  const [tgCheckError, setTgCheckError] = useState<string | null>(null);
+
+  // OnlyFans 3-mode connection states (Bridge Extension / 2FA Live / Session Cookie)
+  const [ofMode, setOfMode] = useState<'bridge' | '2fa' | 'cookie'>('bridge');
+  const [of2faSessionId, setOf2faSessionId] = useState<string | null>(null);
+  const [of2faCode, setOf2faCode] = useState('');
+  const [ofXbcToken, setOfXbcToken] = useState('');
+  const [ofStatusMsg, setOfStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [copiedBridgePath, setCopiedBridgePath] = useState(false);
+
   useEffect(() => {
     if (channel) {
       setActivePlatform(channel.id);
@@ -511,21 +524,106 @@ export const ChannelAuthModal: React.FC<ChannelAuthModalProps> = ({
           {/* 2. TELEGRAM BOT / MTPROTO AUTHENTICATION */}
           {activePlatform === 'telegram' && (
             <div className="space-y-4">
+              <div className="p-3 bg-sky-950/30 border border-sky-500/30 rounded-xl space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-sky-300">
+                    ⚡ Prueba Real en 60 Segundos (Gratis y sin KYC)
+                  </span>
+                  <a
+                    href="https://t.me/BotFather"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-bold flex items-center gap-1"
+                  >
+                    <span>Abrir @BotFather</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+                <ol className="text-[11px] text-slate-300 space-y-1 list-decimal list-inside">
+                  <li>En Telegram abre <strong>@BotFather</strong> y envía el comando <code>/newbot</code>.</li>
+                  <li>Elige un nombre (ej. <em>Velvet VIP</em>) y un usuario terminado en <code>bot</code>.</li>
+                  <li>Pega abajo el Token que te entrega y pulsa <strong>"Probar Token en Vivo"</strong>.</li>
+                </ol>
+              </div>
+
               <div>
                 <label className="block text-xs font-medium text-slate-300 mb-1">
                   Telegram Bot Token (@BotFather)
                 </label>
-                <input
-                  type="text"
-                  placeholder="Ej. 123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ"
-                  value={apiToken}
-                  onChange={(e) => setApiToken(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-sky-500 font-mono"
-                />
-                <p className="text-[11px] text-slate-500 mt-1">
-                  Obtén tu token hablando con @BotFather en Telegram y creando un nuevo bot para la creadora.
-                </p>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    placeholder="Ej. 7123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"
+                    value={apiToken}
+                    onChange={(e) => {
+                      setApiToken(e.target.value);
+                      setTgCheckError(null);
+                    }}
+                    className="flex-1 bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-sky-500 font-mono"
+                  />
+                  <button
+                    type="button"
+                    disabled={tgCheckLoading || !apiToken.trim()}
+                    onClick={async () => {
+                      setTgCheckLoading(true);
+                      setTgCheckError(null);
+                      setTgVerifiedBot(null);
+                      try {
+                        const res = await fetch('/api/channels/telegram/verify', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({ token: apiToken.trim() }),
+                        });
+                        const data = await res.json();
+                        if (!res.ok || !data.ok) {
+                          setTgCheckError(data.error || 'Token inválido');
+                        } else {
+                          setTgVerifiedBot({
+                            username: data.username,
+                            botName: data.botName,
+                            link: data.link,
+                          });
+                          setUsernameOrEmail(data.username);
+                        }
+                      } catch (err: any) {
+                        setTgCheckError(err.message || 'Error verificando token');
+                      } finally {
+                        setTgCheckLoading(false);
+                      }
+                    }}
+                    className="px-3 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-bold whitespace-nowrap cursor-pointer flex items-center gap-1.5"
+                  >
+                    {tgCheckLoading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+                    <span>Probar Token en Vivo</span>
+                  </button>
+                </div>
               </div>
+
+              {tgCheckError && (
+                <div className="p-2.5 bg-red-950/40 border border-red-800/60 rounded-xl text-[11px] text-red-300">
+                  ⚠️ {tgCheckError}
+                </div>
+              )}
+
+              {tgVerifiedBot && (
+                <div className="p-3 bg-emerald-950/35 border border-emerald-500/40 rounded-xl flex items-center justify-between gap-2">
+                  <div className="text-xs text-emerald-300">
+                    <strong>✅ Bot Real Verificado:</strong> {tgVerifiedBot.botName} ({tgVerifiedBot.username})
+                    <p className="text-[11px] text-slate-300 mt-0.5">
+                      Pulsa <strong>"Guardar y Sincronizar"</strong> abajo y escríbele desde tu celular para probar IA + Notas de Voz.
+                    </p>
+                  </div>
+                  <a
+                    href={tgVerifiedBot.link}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="shrink-0 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold flex items-center gap-1"
+                  >
+                    <span>Abrir Chat</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+              )}
 
               <div>
                 <label className="block text-xs font-medium text-slate-300 mb-1">
@@ -539,71 +637,231 @@ export const ChannelAuthModal: React.FC<ChannelAuthModalProps> = ({
                   className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-sky-500"
                 />
               </div>
-
-              <div className="p-3 bg-sky-950/20 border border-sky-500/20 rounded-xl text-xs text-sky-200">
-                ℹ️ Los mensajes de fans en Telegram se recibirán instantáneamente vía MTProto Webhook con latencia menor a 100ms.
-              </div>
             </div>
           )}
 
-          {/* ONLYFANS LOGIN & CREDENTIALS */}
+          {/* ONLYFANS LOGIN, CHROME BRIDGE & 2FA HANDOFF */}
           {activePlatform === 'onlyfans' && (
             <div className="space-y-4">
-              <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1">
-                  Correo Electrónico de OnlyFans (Email)
-                </label>
-                <input
-                  type="email"
-                  placeholder="creadora@gmail.com o correo de la cuenta"
-                  value={usernameOrEmail}
-                  onChange={(e) => setUsernameOrEmail(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-sky-500"
-                />
+              {/* Mode Selector */}
+              <div className="grid grid-cols-3 gap-1.5 bg-slate-950 p-1 rounded-xl border border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => { setOfMode('bridge'); setOfStatusMsg(null); }}
+                  className={`py-2 px-2 rounded-lg text-[11px] font-bold cursor-pointer transition-all ${
+                    ofMode === 'bridge' ? 'bg-sky-600 text-white shadow' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  🧩 Extensión Puente
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setOfMode('2fa'); setOfStatusMsg(null); }}
+                  className={`py-2 px-2 rounded-lg text-[11px] font-bold cursor-pointer transition-all ${
+                    ofMode === '2fa' ? 'bg-sky-600 text-white shadow' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  🔐 Código 2FA Cliente
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setOfMode('cookie'); setOfStatusMsg(null); }}
+                  className={`py-2 px-2 rounded-lg text-[11px] font-bold cursor-pointer transition-all ${
+                    ofMode === 'cookie' ? 'bg-sky-600 text-white shadow' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  🔑 Cookie Sesión
+                </button>
               </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1">
-                  Contraseña de la Cuenta OnlyFans
-                </label>
-                <input
-                  type="password"
-                  placeholder="••••••••••••••••"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-sky-500"
-                />
-                <p className="text-[11px] text-slate-500 mt-1">
-                  🔒 El agente sincroniza y vincula la sesión de OnlyFans para gestionar mensajes en el Inbox unificado.
-                </p>
-              </div>
-
-              {/* Optional Cookie / Token for advanced setups */}
-              <details className="text-xs text-slate-400 group">
-                <summary className="cursor-pointer text-[11px] text-sky-400 hover:text-sky-300 select-none">
-                  + Token de API o Cookie de Sesión 'sess' (Opcional / Avanzado)
-                </summary>
-                <div className="mt-2 space-y-2 pt-2 border-t border-slate-800/80">
-                  <input
-                    type="password"
-                    placeholder="sess=abc123xyz... o token"
-                    value={sessionCookie || apiToken}
-                    onChange={(e) => {
-                      setSessionCookie(e.target.value);
-                      setApiToken(e.target.value);
-                    }}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-sky-500 font-mono"
-                  />
-                  <p className="text-[10px] text-slate-500">
-                    Opcional: Si tienes la cookie 'sess' o auth_id extraída de DevTools, puedes pegarla aquí.
+              {ofMode === 'bridge' && (
+                <div className="space-y-3 p-3.5 bg-slate-950/90 border border-sky-500/30 rounded-xl">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-sky-300">
+                      Método Agencia (Evita bloqueos y códigos 2FA repetidos)
+                    </span>
+                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold">
+                      Recomendado
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-300 leading-relaxed">
+                    La clienta abre su OnlyFans normalmente en Chrome (pasando su verificación una sola vez). La{' '}
+                    <strong>Extensión Puente de VelvetDesk</strong> sincroniza sus chats en vivo con esta Bandeja sin pedir su contraseña desde servidores externos.
                   </p>
+                  <ol className="text-[11px] text-slate-300 space-y-1 list-decimal list-inside bg-slate-900/90 p-2.5 rounded-lg border border-slate-800">
+                    <li>Abre <code>chrome://extensions</code> en Google Chrome y activa <strong>Modo de desarrollador</strong>.</li>
+                    <li>Pulsa <strong>Cargar descomprimida</strong> y elige la carpeta <code>chrome-bridge-extension</code> del proyecto.</li>
+                    <li>Abre OnlyFans y pulsa <strong>"Guardar y Sincronizar Ahora"</strong> en el icono de la extensión.</li>
+                  </ol>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard.writeText('chrome-bridge-extension');
+                        setCopiedBridgePath(true);
+                        setTimeout(() => setCopiedBridgePath(false), 2000);
+                      }}
+                      className="flex-1 py-2 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs text-slate-200 font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Copy className="w-3.5 h-3.5 text-sky-400" />
+                      <span>{copiedBridgePath ? 'Carpeta copiada' : 'Copiar nombre carpeta extensión'}</span>
+                    </button>
+                    <a
+                      href="/fan-demo?platform=onlyfans"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="py-2 px-3 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold flex items-center gap-1.5"
+                    >
+                      <span>Probar como Fan OF</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  </div>
                 </div>
-              </details>
+              )}
+
+              {ofMode === '2fa' && (
+                <div className="space-y-3 p-3.5 bg-slate-950/90 border border-slate-800 rounded-xl">
+                  <p className="text-[11px] text-slate-300">
+                    Cuando conectas la cuenta de un cliente en vivo y OnlyFans envía el <strong>código de verificación (SMS, correo o App)</strong>, ingrésalo aquí para autorizar la sesión:
+                  </p>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1">
+                      1. Correo o @Usuario de la cuenta OnlyFans del cliente
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        placeholder="creadora@gmail.com o @luna_of"
+                        value={usernameOrEmail}
+                        onChange={(e) => setUsernameOrEmail(e.target.value)}
+                        className="flex-1 bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-sky-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            const res = await fetch('/api/channels/onlyfans/request-2fa', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ email: usernameOrEmail || '@onlyfans_client' }),
+                            });
+                            const data = await res.json();
+                            if (data.ok) {
+                              setOf2faSessionId(data.sessionId);
+                              setOfStatusMsg({ ok: true, text: data.message });
+                            } else {
+                              setOfStatusMsg({ ok: false, text: data.error || 'Error preparando sesión 2FA' });
+                            }
+                          } catch (e: any) {
+                            setOfStatusMsg({ ok: false, text: e.message });
+                          }
+                        }}
+                        className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-sky-300 cursor-pointer whitespace-nowrap"
+                      >
+                        Iniciar Paso 2FA
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1">
+                      2. Código de Verificación de 6 dígitos (enviado al cliente)
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        maxLength={8}
+                        placeholder="Ej: 482910"
+                        value={of2faCode}
+                        onChange={(e) => setOf2faCode(e.target.value)}
+                        className="flex-1 bg-slate-900 border border-sky-500/40 rounded-xl px-3 py-2 text-sm font-mono tracking-widest text-white focus:outline-none focus:border-sky-400"
+                      />
+                      <button
+                        type="button"
+                        disabled={!of2faCode.trim()}
+                        onClick={async () => {
+                          try {
+                            const res = await fetch('/api/channels/onlyfans/verify-2fa', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({
+                                sessionId: of2faSessionId,
+                                email: usernameOrEmail || '@onlyfans_client',
+                                code: of2faCode.trim(),
+                              }),
+                            });
+                            const data = await res.json();
+                            if (data.ok) {
+                              setOfStatusMsg({ ok: true, text: '✅ Código 2FA validado y sesión vinculada.' });
+                              onSaveCredentials('onlyfans', {
+                                credentialInfo: data.credentialInfo,
+                                accountUsername: data.accountUsername,
+                                status: 'connected',
+                                sessionCookie: `of_2fa_${of2faCode.trim()}`,
+                              });
+                            } else {
+                              setOfStatusMsg({ ok: false, text: data.error || 'Código inválido' });
+                            }
+                          } catch (e: any) {
+                            setOfStatusMsg({ ok: false, text: e.message });
+                          }
+                        }}
+                        className="px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-bold cursor-pointer whitespace-nowrap"
+                      >
+                        Confirmar 2FA
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {ofMode === 'cookie' && (
+                <div className="space-y-3 p-3.5 bg-slate-950/90 border border-slate-800 rounded-xl">
+                  <p className="text-[11px] text-slate-400">
+                    Si el cliente ya inició sesión en su navegador, extrae de <em>DevTools → Application → Cookies</em> el valor <code>sess</code> y opcionalmente <code>x-bc</code>:
+                  </p>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-300 mb-1">Cookie <code>sess</code> / Auth Session</label>
+                    <input
+                      type="password"
+                      placeholder="sess=eyJhbGciOi..."
+                      value={sessionCookie}
+                      onChange={(e) => setSessionCookie(e.target.value)}
+                      className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-300 mb-1">Header <code>x-bc</code> / <code>auth_id</code> (Opcional)</label>
+                    <input
+                      type="text"
+                      placeholder="x-bc token..."
+                      value={ofXbcToken}
+                      onChange={(e) => {
+                        setOfXbcToken(e.target.value);
+                        setApiToken(e.target.value);
+                      }}
+                      className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white font-mono"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {ofStatusMsg && (
+                <div
+                  className={`p-2.5 rounded-xl text-xs border ${
+                    ofStatusMsg.ok
+                      ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-300'
+                      : 'bg-red-950/40 border-red-800/60 text-red-300'
+                  }`}
+                >
+                  {ofStatusMsg.text}
+                </div>
+              )}
 
               {/* Webhook Endpoint for OnlyFans */}
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="text-xs font-medium text-slate-300">URL de Webhook para OnlyFans</label>
+                  <label className="text-xs font-medium text-slate-300">URL de Webhook Receptor para OnlyFans</label>
                   <button
                     type="button"
                     onClick={handleCopyWebhook}

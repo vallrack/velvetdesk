@@ -25,6 +25,8 @@ export async function startTelegramBot(token: string, db: DB) {
   }
 
   console.log('[Telegram] Starting bot...');
+  // Ensure no active webhook blocks long-polling (prevents 409 Conflict)
+  await fetch(`https://api.telegram.org/bot${token}/deleteWebhook`).catch(() => {});
   const bot = new TelegramBot(token, { polling: true });
   botInstance = bot;
 
