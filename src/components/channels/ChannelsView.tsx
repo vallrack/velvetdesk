@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Radio,
   CheckCircle2,
@@ -15,6 +15,8 @@ import {
   QrCode,
   LogIn,
   Trash2,
+  Copy,
+  Link2,
 } from 'lucide-react';
 import { ChannelIntegration, PlatformId } from '../../types';
 import { PlatformBadge } from '../common/PlatformBadge';
@@ -47,6 +49,57 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
   const [authModalChannel, setAuthModalChannel] = useState<ChannelIntegration | null>(null);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
+
+  // Zero-Friction Client Invite Link & Live 2FA Relay Monitor
+  const [inviteClientName, setInviteClientName] = useState('Valentina');
+  const [copiedInvite, setCopiedInvite] = useState(false);
+  const [pendingRelays, setPendingRelays] = useState<any[]>([]);
+  const [copiedRelayCode, setCopiedRelayCode] = useState<string | null>(null);
+
+  const clientInviteUrl = `${
+    typeof window !== 'undefined' ? window.location.origin : 'https://velvetdesk.app'
+  }/conectar?client=${encodeURIComponent(inviteClientName.trim() || 'Creadora')}`;
+
+  useEffect(() => {
+    const pollRelays = async () => {
+      try {
+        const token = localStorage.getItem('vd_auth_token') || 'velvet-master-admin-token';
+        const res = await fetch('/api/onboarding/pending-codes', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.ok) setPendingRelays(data.relays || []);
+      } catch {}
+    };
+    pollRelays();
+    const t = setInterval(pollRelays, 3500);
+    return () => clearInterval(t);
+  }, []);
+
+  const handleConfirmRelay = async (relay: any) => {
+    try {
+      const token = localStorage.getItem('vd_auth_token') || 'velvet-master-admin-token';
+      await fetch('/api/onboarding/confirm', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          platform: relay.platform || relay.channelId,
+          accountUsername: relay.accountUsername || '@creator_vip',
+          clientName: relay.clientName || 'Creadora',
+        }),
+      });
+      onUpdateChannelCredentials?.((relay.platform || relay.channelId) as PlatformId, {
+        credentialInfo: `Agencia Activa (${relay.clientName} • ${relay.accountUsername})`,
+        accountUsername: relay.accountUsername,
+        status: 'connected',
+      });
+      setPendingRelays((prev) => prev.filter((r) => r.channelId !== relay.channelId));
+    } catch {}
+  };
 
   const handleRefresh = (id: string) => {
     setRefreshingId(id);
@@ -102,6 +155,116 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
       </div>
 
       <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6">
+        {/* Zero-Friction Client Onboarding Link Generator */}
+        <div className="bg-gradient-to-r from-pink-950/40 via-slate-900 to-purple-950/40 border border-pink-500/30 rounded-2xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 shadow-lg">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <Link2 className="w-4 h-4 text-pink-400" />
+              <h3 className="font-bold text-white text-sm">
+                Enlace de Vinculación Rápida para tu Cliente (Cero Pasos Técnicos)
+              </h3>
+              <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold">
+                Modo Agencia
+              </span>
+            </div>
+            <p className="text-xs text-slate-300 max-w-2xl">
+              Envía este link por WhatsApp a la creadora: ella vincula su WhatsApp en 10 segundos y te envía su código de verificación de OnlyFans/Fansly directo aquí en tiempo real sin instalar nada.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+            <input
+              type="text"
+              value={inviteClientName}
+              onChange={(e) => setInviteClientName(e.target.value)}
+              placeholder="Nombre creadora"
+              className="w-36 bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-pink-500"
+              title="Nombre artístico de tu cliente"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                navigator.clipboard.writeText(clientInviteUrl);
+                setCopiedInvite(true);
+                setTimeout(() => setCopiedInvite(false), 2000);
+              }}
+              className="px-3.5 py-2 rounded-xl bg-pink-600 hover:bg-pink-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shadow-md"
+            >
+              {copiedInvite ? <CheckCircle2 className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+              <span>{copiedInvite ? '¡Link Copiado!' : 'Copiar Link Cliente'}</span>
+            </button>
+            <a
+              href={clientInviteUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+              title="Ver cómo lo ve la creadora en su celular"
+            >
+              <span>Vista Cliente</span>
+              <ExternalLink className="w-3.5 h-3.5 text-pink-400" />
+            </a>
+          </div>
+        </div>
+
+        {/* Live Incoming 2FA Codes from Client (/conectar) */}
+        {pendingRelays.length > 0 && (
+          <div className="space-y-2.5">
+            {pendingRelays.map((relay, idx) => (
+              <div
+                key={idx}
+                className="p-4 rounded-2xl bg-emerald-950/40 border border-emerald-500/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3 animate-in fade-in"
+              >
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2 text-xs font-bold text-emerald-300">
+                    <Sparkles className="w-4 h-4 text-emerald-400" />
+                    <span>
+                      Solicitud en Vivo de {relay.clientName} ({String(relay.platform || relay.channelId).toUpperCase()})
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-300">
+                    Cuenta: <strong className="text-white">{relay.accountUsername || 'Pendiente'}</strong>
+                    {relay.code ? (
+                      <>
+                        {' '}• Código 2FA recibido:{' '}
+                        <span className="px-2 py-0.5 rounded bg-slate-950 border border-emerald-500/50 font-mono font-black text-emerald-300 tracking-widest text-sm">
+                          {relay.code}
+                        </span>
+                      </>
+                    ) : (
+                      ' • La clienta ya está lista esperando que inicies sesión en AdsPower para enviarte su código.'
+                    )}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {relay.code && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard.writeText(relay.code);
+                        setCopiedRelayCode(relay.code);
+                        setTimeout(() => setCopiedRelayCode(null), 2000);
+                      }}
+                      className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs text-slate-200 font-semibold flex items-center gap-1 cursor-pointer"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>{copiedRelayCode === relay.code ? 'Copiado' : 'Copiar Código'}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleConfirmRelay(relay)}
+                    className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Confirmar Sesión Activa</span>
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-5">
           {channels.map((ch) => {
             const isRefreshing = refreshingId === ch.id;

@@ -693,19 +693,16 @@ export const ChannelAuthModal: React.FC<ChannelAuthModalProps> = ({
                     <li>Pulsa <strong>Cargar descomprimida</strong> y elige la carpeta <code>chrome-bridge-extension</code> del proyecto.</li>
                     <li>Abre OnlyFans y pulsa <strong>"Guardar y Sincronizar Ahora"</strong> en el icono de la extensión.</li>
                   </ol>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        navigator.clipboard.writeText('chrome-bridge-extension');
-                        setCopiedBridgePath(true);
-                        setTimeout(() => setCopiedBridgePath(false), 2000);
-                      }}
-                      className="flex-1 py-2 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs text-slate-200 font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                  <div className="flex flex-wrap items-center gap-2">
+                    <a
+                      href="/velvetdesk-chrome-bridge.zip"
+                      download
+                      className="flex-1 py-2 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs text-slate-200 font-semibold flex items-center justify-center gap-1.5"
+                      title="Listo para subir a AdsPower, Dolphin{anty} o Chrome Web Store"
                     >
-                      <Copy className="w-3.5 h-3.5 text-sky-400" />
-                      <span>{copiedBridgePath ? 'Carpeta copiada' : 'Copiar nombre carpeta extensión'}</span>
-                    </button>
+                      <ExternalLink className="w-3.5 h-3.5 text-sky-400" />
+                      <span>Descargar Extensión (.ZIP)</span>
+                    </a>
                     <a
                       href="/fan-demo?platform=onlyfans"
                       target="_blank"

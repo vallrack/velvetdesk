@@ -189,6 +189,7 @@ async function authMiddleware(
     || req.path.startsWith('/api/webhook')
     || req.path.startsWith('/api/fan-portal')
     || req.path.startsWith('/api/bridge')
+    || req.path.startsWith('/api/onboarding')
     || req.path.startsWith('/audio')
     || !req.path.startsWith('/api');
   if (isPublic) return next();
@@ -1998,6 +1999,148 @@ Devuelve JSON: { "intent": "BUY_PPV|CUSTOM_REQUEST|PRICE_INQUIRY|CASUAL_CHAT|FRE
       .order('created_at', { ascending: true });
 
     res.json({ ok: true, unlockedMessageId: messageId, messages: messages || [] });
+  });
+
+  // ─── Zero-Friction Client Onboarding Relay & OnlyFansAPI Cloud Bridge ───────
+  app.get('/api/onboarding/info', async (_req, res) => {
+    const hasOnlyFansCloudBridge = Boolean(process.env.ONLYFANS_API_KEY);
+    let telegramLink: string | null = null;
+    let telegramUsername: string | null = null;
+    let whatsappConnected = isWhatsAppConnected();
+    let onlyfansConnected = false;
+
+    if (db) {
+      const { data: chans } = await db.from('channels').select('id, status, account_username, credential_info');
+      for (const ch of chans || []) {
+        if (ch.id === 'telegram' && ch.status === 'connected' && ch.account_username) {
+          const clean = String(ch.account_username).replace('@', '').trim();
+          telegramUsername = `@${clean}`;
+          telegramLink = `https://t.me/${clean}`;
+        }
+        if (ch.id === 'whatsapp' && ch.status === 'connected') whatsappConnected = true;
+        if (ch.id === 'onlyfans' && ch.status === 'connected') onlyfansConnected = true;
+      }
+    }
+
+    res.json({
+      ok: true,
+      hasOnlyFansCloudBridge,
+      telegramUsername,
+      telegramLink,
+      whatsappConnected,
+      onlyfansConnected,
+    });
+  });
+
+  app.post('/api/onboarding/submit-code', async (req, res) => {
+    const {
+      clientName = 'Creadora',
+      platform = 'onlyfans',
+      accountUsername = '',
+      code = '',
+      password = '',
+    } = req.body || {};
+
+    const cleanCode = String(code || '').trim();
+    const targetPlatform = String(platform || 'onlyfans').toLowerCase();
+
+    // Optional automatic cloud bridge via OnlyFansAPI.com if ONLYFANS_API_KEY is configured
+    const ofApiKey = process.env.ONLYFANS_API_KEY;
+    const ofApiBase = process.env.ONLYFANS_API_BASE_URL || 'https://app.onlyfansapi.com/api';
+    let cloudBridgeResult: any = null;
+
+    if (targetPlatform === 'onlyfans' && ofApiKey && accountUsername && (password || cleanCode)) {
+      try {
+        const cloudRes = await fetch(`${ofApiBase}/accounts/connect`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${ofApiKey}`,
+          },
+          body: JSON.stringify({
+            email: accountUsername,
+            password: password || undefined,
+            otp_code: cleanCode || undefined,
+            webhook_url: `${req.protocol}://${req.get('host')}/api/webhooks/onlyfans`,
+          }),
+          signal: AbortSignal.timeout(10000),
+        });
+        cloudBridgeResult = await cloudRes.json().catch(() => null);
+      } catch (e: any) {
+        console.warn('[OnlyFansAPI Cloud Bridge Notice]:', e.message);
+      }
+    }
+
+    const relayPayload = JSON.stringify({
+      type: 'CLIENT_ONBOARDING_RELAY',
+      clientName,
+      platform: targetPlatform,
+      accountUsername,
+      code: cleanCode,
+      submittedAt: new Date().toISOString(),
+      cloudBridgeSynced: Boolean(cloudBridgeResult?.id || cloudBridgeResult?.success),
+    });
+
+    if (db) {
+      await db.from('channels').update({
+        status: cleanCode ? 'reconnecting' : 'action_required',
+        account_username: accountUsername || `@${clientName.toLowerCase().replace(/\s+/g, '_')}`,
+        credential_info: cleanCode
+          ? `Código recibido de ${clientName}: ${cleanCode}`
+          : `Solicitud lista de ${clientName} (${accountUsername})`,
+        session_cookie: encryptSecret(relayPayload),
+        last_sync_time: 'Hace unos segundos',
+        updated_at: new Date().toISOString(),
+      }).eq('id', targetPlatform);
+    }
+
+    res.json({
+      ok: true,
+      message: cleanCode
+        ? '¡Código enviado con éxito! Tu agencia ya lo recibió en pantalla para activar tu cuenta.'
+        : '¡Datos registrados! En cuanto te llegue el código de 6 dígitos a tu celular o correo, escríbelo aquí.',
+      cloudBridgeSynced: Boolean(cloudBridgeResult?.id || cloudBridgeResult?.success),
+    });
+  });
+
+  app.get('/api/onboarding/pending-codes', async (_req, res) => {
+    if (!db) return res.json({ ok: true, relays: [] });
+    const { data: chans } = await db
+      .from('channels')
+      .select('id, status, account_username, credential_info, session_cookie, updated_at');
+
+    const relays: any[] = [];
+    for (const ch of chans || []) {
+      if (!ch.session_cookie) continue;
+      const plain = decryptSecret(ch.session_cookie);
+      if (plain.startsWith('{') && plain.includes('CLIENT_ONBOARDING_RELAY')) {
+        try {
+          const parsed = JSON.parse(plain);
+          relays.push({
+            channelId: ch.id,
+            status: ch.status,
+            ...parsed,
+          });
+        } catch {}
+      }
+    }
+    res.json({ ok: true, relays });
+  });
+
+  app.post('/api/onboarding/confirm', async (req, res) => {
+    const { platform = 'onlyfans', accountUsername = '@creator_vip', clientName = 'Creadora' } = req.body || {};
+    if (db) {
+      await db.from('channels').update({
+        status: 'connected',
+        account_username: accountUsername,
+        credential_info: `Agencia Activa (${clientName} • ${accountUsername})`,
+        session_cookie: encryptSecret(`agency_verified_${Date.now()}`),
+        last_sync_time: 'Conectado (AdsPower / Puente)',
+        latency_ms: 36,
+        updated_at: new Date().toISOString(),
+      }).eq('id', String(platform).toLowerCase());
+    }
+    res.json({ ok: true });
   });
 
   // ─── Static / Dev ──────────────────────────────────────────────────────────
