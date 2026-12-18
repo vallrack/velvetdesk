@@ -76,10 +76,22 @@ export const ChannelAuthModal: React.FC<ChannelAuthModalProps> = ({
   const [verifiedSuccess, setVerifiedSuccess] = useState(false);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
 
-  // Telegram live verification states
+  // Telegram live verification states (Bot API & MTProto Personal)
+  const [tgMode, setTgMode] = useState<'mtproto' | 'bot'>('mtproto');
   const [tgCheckLoading, setTgCheckLoading] = useState(false);
   const [tgVerifiedBot, setTgVerifiedBot] = useState<{ username: string; botName: string; link: string } | null>(null);
   const [tgCheckError, setTgCheckError] = useState<string | null>(null);
+
+  // Telegram MTProto states
+  const [tgMtPhone, setTgMtPhone] = useState('');
+  const [tgMtApiId, setTgMtApiId] = useState('');
+  const [tgMtApiHash, setTgMtApiHash] = useState('');
+  const [tgMtCode, setTgMtCode] = useState('');
+  const [tgMtPassword, setTgMtPassword] = useState('');
+  const [tgMtStep, setTgMtStep] = useState<'phone' | 'code' | 'password' | 'done'>('phone');
+  const [tgMtLoading, setTgMtLoading] = useState(false);
+  const [tgMtHasServerKeys, setTgMtHasServerKeys] = useState<boolean | null>(null);
+  const [tgMtStatusMsg, setTgMtStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   // OnlyFans 3-mode connection states (Bridge Extension / 2FA Live / Session Cookie)
   const [ofMode, setOfMode] = useState<'bridge' | '2fa' | 'cookie'>('bridge');
@@ -97,6 +109,19 @@ export const ChannelAuthModal: React.FC<ChannelAuthModalProps> = ({
       setSessionCookie(channel.sessionCookie || '');
     }
   }, [channel]);
+
+  useEffect(() => {
+    if (isOpen && activePlatform === 'telegram') {
+      fetch('/api/channels/telegram/mtproto/status')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d && typeof d.hasServerApiKeys === 'boolean') {
+            setTgMtHasServerKeys(d.hasServerApiKeys);
+          }
+        })
+        .catch(() => {});
+    }
+  }, [isOpen, activePlatform]);
 
   // QR code refresh timer and auto-detection fetch logic
   useEffect(() => {
@@ -525,122 +550,386 @@ export const ChannelAuthModal: React.FC<ChannelAuthModalProps> = ({
             </div>
           )}
 
-          {/* 2. TELEGRAM BOT / MTPROTO AUTHENTICATION */}
+          {/* 2. TELEGRAM PERSONAL (MTPROTO) & BOT API AUTHENTICATION */}
           {activePlatform === 'telegram' && (
             <div className="space-y-4">
-              <div className="p-3 bg-sky-950/30 border border-sky-500/30 rounded-xl space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-sky-300">
-                    ⚡ Prueba Real en 60 Segundos (Gratis y sin KYC)
-                  </span>
-                  <a
-                    href="https://t.me/BotFather"
-                    target="_blank"
-                    rel="noreferrer"
-                    className="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-bold flex items-center gap-1"
-                  >
-                    <span>Abrir @BotFather</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </a>
-                </div>
-                <ol className="text-[11px] text-slate-300 space-y-1 list-decimal list-inside">
-                  <li>En Telegram abre <strong>@BotFather</strong> y envía el comando <code>/newbot</code>.</li>
-                  <li>Elige un nombre (ej. <em>Velvet VIP</em>) y un usuario terminado en <code>bot</code>.</li>
-                  <li>Pega abajo el Token que te entrega y pulsa <strong>"Probar Token en Vivo"</strong>.</li>
-                </ol>
+              {/* Mode Selector */}
+              <div className="grid grid-cols-2 gap-1.5 bg-slate-950 p-1 rounded-xl border border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setTgMode('mtproto')}
+                  className={`py-2 px-3 rounded-lg text-[11px] font-bold cursor-pointer transition-all ${
+                    tgMode === 'mtproto' ? 'bg-sky-600 text-white shadow' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  👤 Cuenta Personal (MTProto)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTgMode('bot')}
+                  className={`py-2 px-3 rounded-lg text-[11px] font-bold cursor-pointer transition-all ${
+                    tgMode === 'bot' ? 'bg-sky-600 text-white shadow' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  🤖 Bot Oficial (@BotFather)
+                </button>
               </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1">
-                  Telegram Bot Token (@BotFather)
-                </label>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    placeholder="Ej. 7123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"
-                    value={apiToken}
-                    onChange={(e) => {
-                      setApiToken(e.target.value);
-                      setTgCheckError(null);
-                    }}
-                    className="flex-1 bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-sky-500 font-mono"
-                  />
-                  <button
-                    type="button"
-                    disabled={tgCheckLoading || !apiToken.trim()}
-                    onClick={async () => {
-                      setTgCheckLoading(true);
-                      setTgCheckError(null);
-                      setTgVerifiedBot(null);
-                      try {
-                        const res = await fetch('/api/channels/telegram/verify', {
-                          method: 'POST',
-                          headers: { 'Content-Type': 'application/json' },
-                          body: JSON.stringify({ token: apiToken.trim() }),
-                        });
-                        const data = await res.json();
-                        if (!res.ok || !data.ok) {
-                          setTgCheckError(data.error || 'Token inválido');
-                        } else {
-                          setTgVerifiedBot({
-                            username: data.username,
-                            botName: data.botName,
-                            link: data.link,
-                          });
-                          setUsernameOrEmail(data.username);
-                        }
-                      } catch (err: any) {
-                        setTgCheckError(err.message || 'Error verificando token');
-                      } finally {
-                        setTgCheckLoading(false);
-                      }
-                    }}
-                    className="px-3 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-bold whitespace-nowrap cursor-pointer flex items-center gap-1.5"
-                  >
-                    {tgCheckLoading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
-                    <span>Probar Token en Vivo</span>
-                  </button>
-                </div>
-              </div>
-
-              {tgCheckError && (
-                <div className="p-2.5 bg-red-950/40 border border-red-800/60 rounded-xl text-[11px] text-red-300">
-                  ⚠️ {tgCheckError}
-                </div>
-              )}
-
-              {tgVerifiedBot && (
-                <div className="p-3 bg-emerald-950/35 border border-emerald-500/40 rounded-xl flex items-center justify-between gap-2">
-                  <div className="text-xs text-emerald-300">
-                    <strong>✅ Bot Real Verificado:</strong> {tgVerifiedBot.botName} ({tgVerifiedBot.username})
-                    <p className="text-[11px] text-slate-300 mt-0.5">
-                      Pulsa <strong>"Guardar y Sincronizar"</strong> abajo y escríbele desde tu celular para probar IA + Notas de Voz.
-                    </p>
+              {tgMode === 'mtproto' ? (
+                <div className="space-y-3 p-3.5 bg-slate-950/90 border border-sky-500/30 rounded-xl">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-sky-300">
+                      📲 Conecta tu cuenta personal real de Telegram
+                    </span>
+                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold">
+                      DM Directo
+                    </span>
                   </div>
-                  <a
-                    href={tgVerifiedBot.link}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="shrink-0 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold flex items-center gap-1"
-                  >
-                    <span>Abrir Chat</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </a>
-                </div>
-              )}
+                  <p className="text-[11px] text-slate-300 leading-relaxed">
+                    Los fans escriben directo al usuario personal de la creadora (ej. <code>@valentina_real</code>) y todos los mensajes entran en vivo a la Bandeja Unificada.
+                  </p>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1">
-                  Username del Bot o Canal VIP
-                </label>
-                <input
-                  type="text"
-                  placeholder="@VelvetGoddess_bot"
-                  value={usernameOrEmail}
-                  onChange={(e) => setUsernameOrEmail(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-sky-500"
-                />
-              </div>
+                  {tgMtHasServerKeys === false && (
+                    <div className="p-2.5 bg-slate-900 border border-slate-800 rounded-xl space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-amber-300">
+                          Credenciales App de Telegram (my.telegram.org)
+                        </span>
+                        <a
+                          href="https://my.telegram.org"
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-[10px] text-sky-400 hover:text-sky-300 flex items-center gap-1"
+                        >
+                          <span>Obtener gratis</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </div>
+                      <p className="text-[10px] text-slate-400">
+                        Solo se piden si no configuraste <code>TELEGRAM_API_ID</code> y <code>TELEGRAM_API_HASH</code> en Render.
+                      </p>
+                      <div className="grid grid-cols-2 gap-2">
+                        <input
+                          type="text"
+                          placeholder="API ID (ej: 24512345)"
+                          value={tgMtApiId}
+                          onChange={(e) => setTgMtApiId(e.target.value)}
+                          className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono focus:outline-none focus:border-sky-500"
+                        />
+                        <input
+                          type="password"
+                          placeholder="API Hash (32 chars)"
+                          value={tgMtApiHash}
+                          onChange={(e) => setTgMtApiHash(e.target.value)}
+                          className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono focus:outline-none focus:border-sky-500"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Step 1: Phone Number */}
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1">
+                      1. Número de teléfono de Telegram (con código de país)
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        type="tel"
+                        placeholder="+573001234567"
+                        value={tgMtPhone}
+                        onChange={(e) => setTgMtPhone(e.target.value)}
+                        className="flex-1 bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-sky-500"
+                      />
+                      <button
+                        type="button"
+                        disabled={tgMtLoading || !tgMtPhone.trim()}
+                        onClick={async () => {
+                          setTgMtLoading(true);
+                          setTgMtStatusMsg(null);
+                          try {
+                            const res = await fetch('/api/channels/telegram/mtproto/send-code', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({
+                                phone: tgMtPhone.trim(),
+                                ...(tgMtApiId.trim() ? { apiId: tgMtApiId.trim() } : {}),
+                                ...(tgMtApiHash.trim() ? { apiHash: tgMtApiHash.trim() } : {}),
+                              }),
+                            });
+                            const data = await res.json();
+                            if (!res.ok || !data.ok) {
+                              throw new Error(data.error || 'No se pudo solicitar el código.');
+                            }
+                            setTgMtStep('code');
+                            setTgMtStatusMsg({
+                              ok: true,
+                              text: '📩 Código enviado. Revisa el chat oficial de "Telegram" en la app de ese número.',
+                            });
+                          } catch (err: any) {
+                            setTgMtStatusMsg({ ok: false, text: err.message });
+                          } finally {
+                            setTgMtLoading(false);
+                          }
+                        }}
+                        className="px-3 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-bold whitespace-nowrap cursor-pointer flex items-center gap-1.5"
+                      >
+                        {tgMtLoading && tgMtStep === 'phone' ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                        <span>Enviar Código</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Step 2: OTP Code */}
+                  {(tgMtStep === 'code' || tgMtStep === 'password') && (
+                    <div>
+                      <label className="block text-xs font-medium text-slate-300 mb-1">
+                        2. Código de verificación de 5 dígitos (llega dentro de Telegram)
+                      </label>
+                      <div className="flex gap-2">
+                        <input
+                          type="text"
+                          maxLength={8}
+                          placeholder="Ej: 48291"
+                          value={tgMtCode}
+                          onChange={(e) => setTgMtCode(e.target.value)}
+                          className="flex-1 bg-slate-900 border border-sky-500/40 rounded-xl px-3 py-2 text-sm font-mono tracking-widest text-white focus:outline-none focus:border-sky-400"
+                        />
+                        <button
+                          type="button"
+                          disabled={tgMtLoading || !tgMtCode.trim()}
+                          onClick={async () => {
+                            setTgMtLoading(true);
+                            setTgMtStatusMsg(null);
+                            try {
+                              const res = await fetch('/api/channels/telegram/mtproto/verify-code', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({
+                                  code: tgMtCode.trim(),
+                                  ...(tgMtPassword ? { password: tgMtPassword } : {}),
+                                }),
+                              });
+                              const data = await res.json();
+                              if (data.requires2FA) {
+                                setTgMtStep('password');
+                                setTgMtStatusMsg({
+                                  ok: true,
+                                  text: data.message || 'Ingresa tu contraseña de verificación en dos pasos (2FA).',
+                                });
+                                return;
+                              }
+                              if (!res.ok || !data.ok) {
+                                throw new Error(data.error || 'Código incorrecto.');
+                              }
+                              setTgMtStep('done');
+                              setTgMtStatusMsg({
+                                ok: true,
+                                text: `✅ Cuenta personal conectada (${data.username || tgMtPhone}).`,
+                              });
+                              onSaveCredentials('telegram', {
+                                credentialInfo: data.fullName ? `${data.fullName} (${data.username})` : `Personal (${data.username || tgMtPhone})`,
+                                accountUsername: data.username || tgMtPhone,
+                                status: 'connected',
+                              });
+                              setTimeout(() => onClose(), 900);
+                            } catch (err: any) {
+                              setTgMtStatusMsg({ ok: false, text: err.message });
+                            } finally {
+                              setTgMtLoading(false);
+                            }
+                          }}
+                          className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
+                        >
+                          {tgMtLoading ? 'Validando...' : 'Confirmar Código'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Step 3: Optional 2FA Cloud Password */}
+                  {tgMtStep === 'password' && (
+                    <div>
+                      <label className="block text-xs font-medium text-slate-300 mb-1">
+                        3. Contraseña de Verificación en Dos Pasos (2FA de Telegram)
+                      </label>
+                      <div className="flex gap-2">
+                        <input
+                          type="password"
+                          placeholder="Tu contraseña 2FA de Telegram"
+                          value={tgMtPassword}
+                          onChange={(e) => setTgMtPassword(e.target.value)}
+                          className="flex-1 bg-slate-900 border border-amber-500/40 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-400"
+                        />
+                        <button
+                          type="button"
+                          disabled={tgMtLoading || !tgMtPassword}
+                          onClick={async () => {
+                            setTgMtLoading(true);
+                            setTgMtStatusMsg(null);
+                            try {
+                              const res = await fetch('/api/channels/telegram/mtproto/verify-password', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ password: tgMtPassword }),
+                              });
+                              const data = await res.json();
+                              if (!res.ok || !data.ok) {
+                                throw new Error(data.error || 'Contraseña 2FA incorrecta.');
+                              }
+                              setTgMtStep('done');
+                              setTgMtStatusMsg({
+                                ok: true,
+                                text: `✅ Cuenta personal conectada (${data.username || tgMtPhone}).`,
+                              });
+                              onSaveCredentials('telegram', {
+                                credentialInfo: data.fullName ? `${data.fullName} (${data.username})` : `Personal (${data.username || tgMtPhone})`,
+                                accountUsername: data.username || tgMtPhone,
+                                status: 'connected',
+                              });
+                              setTimeout(() => onClose(), 900);
+                            } catch (err: any) {
+                              setTgMtStatusMsg({ ok: false, text: err.message });
+                            } finally {
+                              setTgMtLoading(false);
+                            }
+                          }}
+                          className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
+                        >
+                          {tgMtLoading ? 'Verificando...' : 'Desbloquear 2FA'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {tgMtStatusMsg && (
+                    <div
+                      className={`p-2.5 rounded-xl text-[11px] border ${
+                        tgMtStatusMsg.ok
+                          ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-300'
+                          : 'bg-red-950/40 border-red-800/60 text-red-300'
+                      }`}
+                    >
+                      {tgMtStatusMsg.text}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <>
+                  <div className="p-3 bg-sky-950/30 border border-sky-500/30 rounded-xl space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-sky-300">
+                        ⚡ Bot Oficial (Webhooks 24/7 sin riesgo de baneo)
+                      </span>
+                      <a
+                        href="https://t.me/BotFather"
+                        target="_blank"
+                        rel="noreferrer"
+                        className="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-bold flex items-center gap-1"
+                      >
+                        <span>Abrir @BotFather</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    </div>
+                    <ol className="text-[11px] text-slate-300 space-y-1 list-decimal list-inside">
+                      <li>En Telegram abre <strong>@BotFather</strong> y envía el comando <code>/newbot</code>.</li>
+                      <li>Elige un nombre (ej. <em>Velvet VIP</em>) y un usuario terminado en <code>bot</code>.</li>
+                      <li>Pega abajo el Token que te entrega y pulsa <strong>"Probar Token en Vivo"</strong>.</li>
+                    </ol>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1">
+                      Telegram Bot Token (@BotFather)
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        placeholder="Ej. 7123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"
+                        value={apiToken}
+                        onChange={(e) => {
+                          setApiToken(e.target.value);
+                          setTgCheckError(null);
+                        }}
+                        className="flex-1 bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-sky-500 font-mono"
+                      />
+                      <button
+                        type="button"
+                        disabled={tgCheckLoading || !apiToken.trim()}
+                        onClick={async () => {
+                          setTgCheckLoading(true);
+                          setTgCheckError(null);
+                          setTgVerifiedBot(null);
+                          try {
+                            const res = await fetch('/api/channels/telegram/verify', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ token: apiToken.trim() }),
+                            });
+                            const data = await res.json();
+                            if (!res.ok || !data.ok) {
+                              setTgCheckError(data.error || 'Token inválido');
+                            } else {
+                              setTgVerifiedBot({
+                                username: data.username,
+                                botName: data.botName,
+                                link: data.link,
+                              });
+                              setUsernameOrEmail(data.username);
+                            }
+                          } catch (err: any) {
+                            setTgCheckError(err.message || 'Error verificando token');
+                          } finally {
+                            setTgCheckLoading(false);
+                          }
+                        }}
+                        className="px-3 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-bold whitespace-nowrap cursor-pointer flex items-center gap-1.5"
+                      >
+                        {tgCheckLoading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+                        <span>Probar Token en Vivo</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {tgCheckError && (
+                    <div className="p-2.5 bg-red-950/40 border border-red-800/60 rounded-xl text-[11px] text-red-300">
+                      ⚠️ {tgCheckError}
+                    </div>
+                  )}
+
+                  {tgVerifiedBot && (
+                    <div className="p-3 bg-emerald-950/35 border border-emerald-500/40 rounded-xl flex items-center justify-between gap-2">
+                      <div className="text-xs text-emerald-300">
+                        <strong>✅ Bot Real Verificado:</strong> {tgVerifiedBot.botName} ({tgVerifiedBot.username})
+                        <p className="text-[11px] text-slate-300 mt-0.5">
+                          Pulsa <strong>"Guardar y Sincronizar"</strong> abajo y escríbele desde tu celular para probar IA + Notas de Voz.
+                        </p>
+                      </div>
+                      <a
+                        href={tgVerifiedBot.link}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="shrink-0 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold flex items-center gap-1"
+                      >
+                        <span>Abrir Chat</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1">
+                      Username del Bot o Canal VIP
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="@VelvetGoddess_bot"
+                      value={usernameOrEmail}
+                      onChange={(e) => setUsernameOrEmail(e.target.value)}
+                      className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-sky-500"
+                    />
+                  </div>
+                </>
+              )}
             </div>
           )}
 
@@ -1094,24 +1383,26 @@ export const ChannelAuthModal: React.FC<ChannelAuthModalProps> = ({
             >
               Cerrar
             </button>
-            <button
-              type="button"
-              disabled={isVerifying}
-              onClick={handleTestAndConnect}
-              className="px-5 py-2 text-xs font-medium bg-gradient-to-r from-pink-600 to-rose-600 hover:from-pink-500 hover:to-rose-500 disabled:opacity-50 text-white rounded-xl flex items-center gap-2 shadow-lg shadow-pink-600/25 cursor-pointer font-bold"
-            >
-              {isVerifying ? (
-                <>
-                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                  <span>Verificando...</span>
-                </>
-              ) : (
-                <>
-                  <ShieldCheck className="w-3.5 h-3.5" />
-                  <span>Guardar y Sincronizar</span>
-                </>
-              )}
-            </button>
+            {!(activePlatform === 'telegram' && tgMode === 'mtproto') && (
+              <button
+                type="button"
+                disabled={isVerifying}
+                onClick={handleTestAndConnect}
+                className="px-5 py-2 text-xs font-medium bg-gradient-to-r from-pink-600 to-rose-600 hover:from-pink-500 hover:to-rose-500 disabled:opacity-50 text-white rounded-xl flex items-center gap-2 shadow-lg shadow-pink-600/25 cursor-pointer font-bold"
+              >
+                {isVerifying ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>Verificando...</span>
+                  </>
+                ) : (
+                  <>
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    <span>Guardar y Sincronizar</span>
+                  </>
+                )}
+              </button>
+            )}
           </div>
         </div>
       </div>

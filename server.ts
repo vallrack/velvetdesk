@@ -31,6 +31,18 @@ if (typeof globalThis.WebSocket === 'undefined') {
 // Channel integrations
 import { startOnlyFansPoller, stopOnlyFansPoller, disconnectOnlyFans } from './src/integrations/onlyfans.js';
 import { startTelegramBot, stopTelegramBot, disconnectTelegram, sendTelegramMessage, isTelegramConnected } from './src/integrations/telegram.js';
+import {
+  startTelegramMtproto,
+  disconnectTelegramMtproto,
+  sendTelegramMtprotoMessage,
+  isTelegramMtprotoConnected,
+  getTelegramMtprotoUser,
+  hasServerMtprotoCredentials,
+  parseMtprotoConfig,
+  sendTelegramMtprotoCode,
+  verifyTelegramMtprotoCode,
+  verifyTelegramMtprotoPassword,
+} from './src/integrations/telegramMtproto.js';
 import { startWhatsAppBot, getWhatsAppQR, stopWhatsAppBot, disconnectWhatsApp, sendWhatsAppMessage, isWhatsAppConnected, getWhatsAppUser, isWhatsAppStarting, requestWhatsAppPairingCode } from './src/integrations/whatsapp.js';
 import { startFanslyPoller, stopFanslyPoller, disconnectFansly } from './src/integrations/fansly.js';
 import { startScatbookPoller, stopScatbookPoller, disconnectScatbook } from './src/integrations/scatbook.js';
@@ -184,7 +196,7 @@ async function authMiddleware(
   const isPublic = publicPaths.includes(req.path)
     || req.path.endsWith('/disconnect')
     || req.path.startsWith('/api/channels/whatsapp')
-    || req.path.startsWith('/api/channels/telegram/verify')
+    || req.path.startsWith('/api/channels/telegram')
     || req.path.startsWith('/api/channels/onlyfans')
     || req.path.startsWith('/api/webhook')
     || req.path.startsWith('/api/fan-portal')
@@ -419,7 +431,7 @@ async function startServer() {
         latencyMs = isReallyConnected ? Date.now() - t0 + 10 : 0;
         break;
       case 'telegram':
-        isReallyConnected = isTelegramConnected();
+        isReallyConnected = isTelegramConnected() || isTelegramMtprotoConnected();
         latencyMs = isReallyConnected ? Date.now() - t0 + 12 : 0;
         break;
       case 'onlyfans': {
@@ -599,6 +611,7 @@ async function startServer() {
         break;
       case 'telegram':
         await disconnectTelegram(database);
+        await disconnectTelegramMtproto(database);
         break;
       case 'fansly':
         await disconnectFansly(database);
@@ -717,10 +730,15 @@ async function startServer() {
               console.log(`[WhatsApp Outbound] Creator message dispatched to ${jid} ✅`);
             }
           } else if (thread.platform === 'telegram') {
-            const tgChatId = (thread.id || '').replace('tg-', '').trim();
+            const tgChatId = (thread.id || '').replace(/^tg-/, '').trim();
             if (tgChatId) {
-              await sendTelegramMessage(tgChatId, msg.text || '', msg.media);
-              console.log(`[Telegram Outbound] Creator message dispatched to ${tgChatId} ✅`);
+              if (isTelegramMtprotoConnected()) {
+                await sendTelegramMtprotoMessage(tgChatId, msg.text || '', msg.media);
+                console.log(`[Telegram MTProto Outbound] Creator message dispatched to ${tgChatId} ✅`);
+              } else {
+                await sendTelegramMessage(tgChatId, msg.text || '', msg.media);
+                console.log(`[Telegram Bot Outbound] Creator message dispatched to ${tgChatId} ✅`);
+              }
             }
           } else {
             queueBridgeOutbound({
@@ -1532,7 +1550,7 @@ Devuelve JSON: { "intent": "BUY_PPV|CUSTOM_REQUEST|PRICE_INQUIRY|CASUAL_CHAT|FRE
     }
   }
 
-  // Telegram Real-Time Token Verification
+  // Telegram Real-Time Token Verification (BotFather)
   app.post('/api/channels/telegram/verify', async (req, res) => {
     const { token } = req.body || {};
     if (!token || typeof token !== 'string' || !token.includes(':')) {
@@ -1554,6 +1572,74 @@ Devuelve JSON: { "intent": "BUY_PPV|CUSTOM_REQUEST|PRICE_INQUIRY|CASUAL_CHAT|FRE
     } catch (e: any) {
       return res.status(500).json({ ok: false, error: e.message || 'No se pudo contactar con api.telegram.org' });
     }
+  });
+
+  // Telegram Personal Account (MTProto / GramJS) Endpoints
+  app.get('/api/channels/telegram/mtproto/status', async (_req, res) => {
+    res.json({
+      ok: true,
+      connected: isTelegramMtprotoConnected(),
+      username: getTelegramMtprotoUser(),
+      hasServerApiKeys: hasServerMtprotoCredentials(),
+    });
+  });
+
+  app.post('/api/channels/telegram/mtproto/send-code', async (req, res) => {
+    const { phone, apiId, apiHash } = req.body || {};
+    try {
+      const result = await sendTelegramMtprotoCode({ phone, apiId, apiHash });
+      res.json({ ok: true, ...result });
+    } catch (err: any) {
+      console.error('[Telegram MTProto send-code Error]:', err.message);
+      res.status(400).json({ ok: false, error: err.message || 'No se pudo solicitar el código en Telegram.' });
+    }
+  });
+
+  app.post('/api/channels/telegram/mtproto/verify-code', async (req, res) => {
+    const database = requireDb(res); if (!database) return;
+    const { code, password } = req.body || {};
+    try {
+      const result = await verifyTelegramMtprotoCode({ code, password }, database, encryptSecret);
+      res.json(result);
+    } catch (err: any) {
+      console.error('[Telegram MTProto verify-code Error]:', err.message);
+      res.status(400).json({ ok: false, error: err.message || 'Error verificando código de Telegram.' });
+    }
+  });
+
+  app.post('/api/channels/telegram/mtproto/verify-password', async (req, res) => {
+    const database = requireDb(res); if (!database) return;
+    const { password } = req.body || {};
+    try {
+      const result = await verifyTelegramMtprotoPassword(String(password || ''), database, encryptSecret);
+      res.json(result);
+    } catch (err: any) {
+      console.error('[Telegram MTProto verify-password Error]:', err.message);
+      res.status(400).json({ ok: false, error: err.message || 'Contraseña 2FA de Telegram incorrecta.' });
+    }
+  });
+
+  app.post('/api/channels/telegram/send', async (req, res) => {
+    const { chatId, text, media } = req.body || {};
+    if (!chatId) return res.status(400).json({ error: 'chatId de Telegram requerido' });
+    try {
+      let ok = false;
+      if (isTelegramMtprotoConnected()) {
+        ok = await sendTelegramMtprotoMessage(chatId, text || '', media);
+      } else if (isTelegramConnected()) {
+        ok = await sendTelegramMessage(chatId, text || '', media);
+      }
+      return res.json({ success: ok, mode: isTelegramMtprotoConnected() ? 'mtproto' : 'bot' });
+    } catch (err: any) {
+      return res.status(500).json({ error: err.message || 'Error enviando mensaje de Telegram' });
+    }
+  });
+
+  app.post('/api/channels/telegram/disconnect', async (_req, res) => {
+    const database = requireDb(res); if (!database) return;
+    await disconnectTelegram(database);
+    await disconnectTelegramMtproto(database);
+    res.json({ success: true, message: 'Telegram desconectado' });
   });
 
   // OnlyFans Guided 2FA & Session Handoff Endpoints
@@ -2274,11 +2360,15 @@ async function restartChannelIntegration(id: string, channelData: any) {
         await startOnlyFansPoller(plainCookie || plainToken, db!);
       }
       break;
-    case 'telegram':
-      if (plainToken) {
+    case 'telegram': {
+      const mtConfig = parseMtprotoConfig(plainCookie);
+      if (mtConfig) {
+        await startTelegramMtproto(mtConfig, db!);
+      } else if (plainToken) {
         await startTelegramBot(plainToken, db!);
       }
       break;
+    }
     case 'whatsapp':
       await startWhatsAppBot(db!);
       break;

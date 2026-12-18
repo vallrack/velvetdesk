@@ -404,27 +404,46 @@ app.post(['/api/channels/:id/refresh', '/channels/:id/refresh'], async (req: Req
       let detectedCred = ch?.credential_info || '';
       let forcedStatus: string | null = null;
 
-      if (id === 'telegram' && plainToken) {
-        try {
-          const tgRes = await fetch(`https://api.telegram.org/bot${plainToken}/getMe`, {
-            signal: AbortSignal.timeout(4000),
-          });
-          const tgData: any = await tgRes.json();
-          latencyMs = Date.now() - t0;
-          isConnected = Boolean(tgData.ok);
-          if (isConnected) {
-            const host = req.headers['x-forwarded-host'] || req.headers.host;
-            const proto = req.headers['x-forwarded-proto'] || 'https';
-            if (host) {
-              const expectedWebhook = `${proto}://${host}/api/webhooks/telegram`;
-              await fetch(`https://api.telegram.org/bot${plainToken}/setWebhook?url=${encodeURIComponent(expectedWebhook)}`, {
-                signal: AbortSignal.timeout(4000),
-              }).catch(() => {});
+      if (id === 'telegram') {
+        const isMtproto = Boolean(plainCookie && plainCookie.includes('"mtproto"'));
+        if (isMtproto && WHATSAPP_DAEMON_URL) {
+          try {
+            const stRes = await fetch(`${WHATSAPP_DAEMON_URL}/api/channels/telegram/mtproto/status`, {
+              signal: AbortSignal.timeout(12000),
+            });
+            latencyMs = Date.now() - t0;
+            if (stRes.ok) {
+              const stJson: any = await stRes.json();
+              isConnected = Boolean(stJson?.connected);
+              if (stJson?.username) {
+                detectedUsername = String(stJson.username);
+              }
             }
+          } catch {
+            isConnected = ch?.status === 'connected';
           }
-        } catch {
-          isConnected = false;
-          latencyMs = 0;
+        } else if (plainToken) {
+          try {
+            const tgRes = await fetch(`https://api.telegram.org/bot${plainToken}/getMe`, {
+              signal: AbortSignal.timeout(4000),
+            });
+            const tgData: any = await tgRes.json();
+            latencyMs = Date.now() - t0;
+            isConnected = Boolean(tgData.ok);
+            if (isConnected) {
+              const host = req.headers['x-forwarded-host'] || req.headers.host;
+              const proto = req.headers['x-forwarded-proto'] || 'https';
+              if (host) {
+                const expectedWebhook = `${proto}://${host}/api/webhooks/telegram`;
+                await fetch(`https://api.telegram.org/bot${plainToken}/setWebhook?url=${encodeURIComponent(expectedWebhook)}`, {
+                  signal: AbortSignal.timeout(4000),
+                }).catch(() => {});
+              }
+            }
+          } catch {
+            isConnected = false;
+            latencyMs = 0;
+          }
         }
       } else if (id === 'fansly' && plainToken) {
         try {
@@ -676,12 +695,12 @@ app.post(['/api/channels/whatsapp/pairing-code', '/channels/whatsapp/pairing-cod
 app.post(['/api/channels/:id/disconnect', '/channels/:id/disconnect'], async (req: Request, res: Response) => {
   const { id } = req.params;
 
-  if (id === 'whatsapp' && WHATSAPP_DAEMON_URL) {
+  if ((id === 'whatsapp' || id === 'telegram') && WHATSAPP_DAEMON_URL) {
     try {
-      fetch(`${WHATSAPP_DAEMON_URL}/api/channels/whatsapp/disconnect`, {
+      fetch(`${WHATSAPP_DAEMON_URL}/api/channels/${id}/disconnect`, {
         method: 'POST',
         signal: AbortSignal.timeout(6000),
-      }).catch((e) => console.warn('[WhatsApp Daemon Disconnect Warning]:', e.message));
+      }).catch((e) => console.warn(`[${id} Daemon Disconnect Warning]:`, e.message));
     } catch {}
   }
 
@@ -805,18 +824,34 @@ app.post(['/api/threads/:id/messages', '/threads/:id/messages'], async (req: Req
               }).catch((err) => console.warn('[Vercel WhatsApp Outbound Error]:', err.message));
             }
           } else if (thread.platform === 'telegram') {
-            const { data: tgChannel } = await db.from('channels').select('api_key_or_token').eq('id', 'telegram').single();
-            if (tgChannel?.api_key_or_token) {
-              let tgChatTarget = '';
-              if (String(thread.id || '').startsWith('tg-')) {
-                tgChatTarget = String(thread.id).replace(/^tg-/, '').trim();
+            const { data: tgChannel } = await db
+              .from('channels')
+              .select('api_key_or_token, session_cookie')
+              .eq('id', 'telegram')
+              .single();
+
+            let tgChatTarget = '';
+            if (String(thread.id || '').startsWith('tg-')) {
+              tgChatTarget = String(thread.id).replace(/^tg-/, '').trim();
+            }
+            if (!tgChatTarget) {
+              const { data: fanData } = await db.from('fans').select('phone_or_username').eq('id', thread.fan_id).single();
+              if (fanData?.phone_or_username) {
+                tgChatTarget = String(fanData.phone_or_username).trim();
               }
-              if (!tgChatTarget) {
-                const { data: fanData } = await db.from('fans').select('phone_or_username').eq('id', thread.fan_id).single();
-                if (fanData?.phone_or_username && !String(fanData.phone_or_username).startsWith('@')) {
-                  tgChatTarget = String(fanData.phone_or_username).trim();
-                }
-              }
+            }
+
+            const plainCookie = decryptSecret(tgChannel?.session_cookie || '');
+            const isMtproto = Boolean(plainCookie && plainCookie.includes('"mtproto"'));
+
+            if (isMtproto && WHATSAPP_DAEMON_URL && tgChatTarget) {
+              await fetch(`${WHATSAPP_DAEMON_URL}/api/channels/telegram/send`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ chatId: tgChatTarget, text: msg.text || '', media: msg.media || null }),
+                signal: AbortSignal.timeout(15000),
+              }).catch((err) => console.warn('[Vercel Telegram MTProto Outbound Error]:', err.message));
+            } else if (tgChannel?.api_key_or_token) {
               const plainTgToken = decryptSecret(tgChannel.api_key_or_token);
               if (tgChatTarget && plainTgToken) {
                 const host = req.headers['x-forwarded-host'] || req.headers.host;
@@ -2126,6 +2161,60 @@ app.post(['/api/channels/telegram/verify', '/channels/telegram/verify'], async (
     });
   } catch (e: any) {
     return res.status(500).json({ ok: false, error: e.message || 'No se pudo contactar con api.telegram.org' });
+  }
+});
+
+// Telegram Personal Account (MTProto / GramJS) Proxy to 24/7 Render Daemon
+async function proxyTelegramMtproto(pathSuffix: string, method: 'GET' | 'POST', body?: any) {
+  if (!WHATSAPP_DAEMON_URL) {
+    throw new Error('No hay daemon configurado (WHATSAPP_DAEMON_URL). Ejecuta el servidor Node/Render.');
+  }
+  const r = await fetch(`${WHATSAPP_DAEMON_URL}/api/channels/telegram/mtproto/${pathSuffix}`, {
+    method,
+    headers: method === 'POST' ? { 'Content-Type': 'application/json' } : undefined,
+    body: method === 'POST' ? JSON.stringify(body || {}) : undefined,
+    signal: AbortSignal.timeout(25000),
+  });
+  const data = await r.json().catch(() => ({ ok: false, error: `Error del daemon (${r.status})` }));
+  return { status: r.status, data };
+}
+
+app.get(['/api/channels/telegram/mtproto/status', '/channels/telegram/mtproto/status'], async (_req: Request, res: Response) => {
+  try {
+    const { status, data } = await proxyTelegramMtproto('status', 'GET');
+    return res.status(status).json(data);
+  } catch (e: any) {
+    return res.status(503).json({ ok: false, connected: false, error: e.message });
+  }
+});
+
+app.post(['/api/channels/telegram/mtproto/send-code', '/channels/telegram/mtproto/send-code'], async (req: Request, res: Response) => {
+  try {
+    const { status, data } = await proxyTelegramMtproto('send-code', 'POST', req.body);
+    return res.status(status).json(data);
+  } catch (e: any) {
+    return res.status(503).json({
+      ok: false,
+      error: `No se pudo contactar al motor MTProto en Render (${e.message}). Si Render estaba dormido, espera 20 segundos y reintenta.`,
+    });
+  }
+});
+
+app.post(['/api/channels/telegram/mtproto/verify-code', '/channels/telegram/mtproto/verify-code'], async (req: Request, res: Response) => {
+  try {
+    const { status, data } = await proxyTelegramMtproto('verify-code', 'POST', req.body);
+    return res.status(status).json(data);
+  } catch (e: any) {
+    return res.status(503).json({ ok: false, error: e.message });
+  }
+});
+
+app.post(['/api/channels/telegram/mtproto/verify-password', '/channels/telegram/mtproto/verify-password'], async (req: Request, res: Response) => {
+  try {
+    const { status, data } = await proxyTelegramMtproto('verify-password', 'POST', req.body);
+    return res.status(status).json(data);
+  } catch (e: any) {
+    return res.status(503).json({ ok: false, error: e.message });
   }
 });
 
