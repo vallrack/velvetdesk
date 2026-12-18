@@ -88,7 +88,7 @@ CREATE TABLE IF NOT EXISTS public.messages (
   timestamp       TEXT NOT NULL DEFAULT '',
   media           JSONB,
   scheduled_for   TIMESTAMPTZ,
-  status          TEXT CHECK (status IN ('sending','sent','delivered','read')),
+  status          TEXT CHECK (status IN ('sending','sent','delivered','read','failed','scheduled')),
   payment_details JSONB,
   created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -308,4 +308,16 @@ CREATE POLICY "Service role full access vault_media"
 ON storage.objects FOR ALL TO service_role
 USING (bucket_id = 'vault_media')
 WITH CHECK (bucket_id = 'vault_media');
+
+-- ============================================================
+-- STORAGE: wa_session private bucket (WhatsApp Baileys auth backup)
+-- ============================================================
+INSERT INTO storage.buckets (id, name, public)
+VALUES ('wa_session', 'wa_session', false)
+ON CONFLICT (id) DO UPDATE SET public = false;
+
+CREATE POLICY "Service role full access wa_session"
+ON storage.objects FOR ALL TO service_role
+USING (bucket_id = 'wa_session')
+WITH CHECK (bucket_id = 'wa_session');
 
