@@ -36,9 +36,11 @@ interface PendingMtprotoAuth {
 let mtClient: any | null = null;
 let mtUsername: string | null = null;
 let mtPhone: string | null = null;
+let mtSelfId: string | null = null;
 let isStartingMtproto = false;
 let pendingAuth: PendingMtprotoAuth | null = null;
 let activeDbRef: DB | null = null;
+let handlerAttached = false;
 
 const handledMsgIds = new Set<string>();
 
@@ -121,21 +123,229 @@ async function updateTelegramChannelRow(db: DB | undefined, fields: Record<strin
   }
 }
 
+function extractMessageText(message: any): string {
+  if (!message) return '[Mensaje]';
+  if (message.message) return String(message.message);
+  if (message.voice) return '[Nota de voz]';
+  if (message.photo) return '[Foto]';
+  if (message.video) return '[Video]';
+  if (message.document) return '[Archivo]';
+  if (message.sticker) return '[Sticker]';
+  return '[Mensaje]';
+}
+
+async function ensureFanAndThread(
+  db: DB,
+  peerId: string,
+  peerEntity: any,
+  lastText: string,
+  lastTime: string,
+  unreadDeltaOrCount: number,
+  setExactUnread = false,
+  updatedAtIso?: string
+) {
+  const firstName = peerEntity?.firstName || '';
+  const lastName = peerEntity?.lastName || '';
+  const fanName = `${firstName} ${lastName}`.trim() || peerEntity?.username || `Telegram ${peerId.slice(-4)}`;
+  const fanHandle = peerEntity?.username ? `@${peerEntity.username}` : `tg_${peerId}`;
+  const threadId = `tg-${peerId}`;
+
+  let { data: fan } = await db
+    .from('fans')
+    .select('*')
+    .eq('platform', 'telegram')
+    .or(`phone_or_username.eq.${peerId},handle.eq.${fanHandle}`)
+    .limit(1)
+    .maybeSingle();
+
+  if (!fan) {
+    const { data: newFan } = await db
+      .from('fans')
+      .insert({
+        name: fanName,
+        handle: fanHandle,
+        avatar: `https://ui-avatars.com/api/?name=${encodeURIComponent(fanName)}&background=229ed9&color=fff`,
+        platform: 'telegram',
+        phone_or_username: peerId,
+        notes: 'Fan conectado vía Telegram Personal (MTProto)',
+      })
+      .select()
+      .single();
+    fan = newFan;
+  } else if (fan.phone_or_username !== peerId) {
+    await db.from('fans').update({ phone_or_username: peerId }).eq('id', fan.id);
+  }
+
+  if (!fan) return null;
+
+  let { data: thread } = await db.from('threads').select('*').eq('id', threadId).maybeSingle();
+  if (!thread) {
+    const { data: legacyThread } = await db
+      .from('threads')
+      .select('*')
+      .eq('fan_id', fan.id)
+      .eq('platform', 'telegram')
+      .maybeSingle();
+    thread = legacyThread;
+  }
+
+  if (!thread) {
+    const { data: newThread } = await db
+      .from('threads')
+      .insert({
+        id: threadId,
+        fan_id: fan.id,
+        fan_name: fanName,
+        fan_handle: fanHandle,
+        fan_avatar: fan.avatar,
+        platform: 'telegram',
+        attended_by: 'bot',
+        last_message: lastText,
+        last_message_time: lastTime,
+        unread_count: Math.max(0, unreadDeltaOrCount),
+        fan_tier: fan.tier,
+        total_spent: fan.total_spent,
+        is_online: true,
+        ...(updatedAtIso ? { updated_at: updatedAtIso } : {}),
+      })
+      .select()
+      .single();
+    thread = newThread;
+  } else {
+    const nextUnread = setExactUnread
+      ? Math.max(0, unreadDeltaOrCount)
+      : Math.max(0, (thread.unread_count || 0) + unreadDeltaOrCount);
+    await db
+      .from('threads')
+      .update({
+        last_message: lastText,
+        last_message_time: lastTime,
+        unread_count: nextUnread,
+        is_online: true,
+        updated_at: updatedAtIso || new Date().toISOString(),
+      })
+      .eq('id', thread.id);
+  }
+
+  if (!thread) return null;
+  return { fan, thread, fanName, fanHandle };
+}
+
+export async function syncRecentTelegramMtprotoDialogs(
+  db: DB,
+  limitDialogs = 12,
+  msgsPerDialog = 10
+): Promise<{ ok: boolean; syncedDialogs: number; syncedMessages: number }> {
+  if (!mtClient || !mtClient.connected) {
+    return { ok: false, syncedDialogs: 0, syncedMessages: 0 };
+  }
+
+  let syncedDialogs = 0;
+  let syncedMessages = 0;
+
+  try {
+    const me = await mtClient.getMe().catch(() => null);
+    if (me?.id) mtSelfId = String(me.id);
+
+    const dialogs = await mtClient.getDialogs({ limit: 25 });
+    const privateDialogs = (dialogs || []).filter((d: any) => {
+      const ent = d?.entity;
+      if (!d?.isUser || !ent || ent.bot) return false;
+      const eid = String(ent.id || '');
+      if (!eid || eid === '777000' || (mtSelfId && eid === mtSelfId)) return false;
+      return true;
+    }).slice(0, limitDialogs);
+
+    for (const dialog of privateDialogs) {
+      const ent = dialog.entity;
+      const peerId = String(ent.id);
+      const history = await mtClient.getMessages(ent, { limit: msgsPerDialog }).catch(() => []);
+      if (!history || history.length === 0) continue;
+
+      const chronological = [...history].reverse();
+      const latest = chronological[chronological.length - 1];
+      const latestDate = latest?.date ? new Date(Number(latest.date) * 1000) : new Date();
+      const latestText = extractMessageText(latest);
+      const latestTimeStr = latestDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+      const ensured = await ensureFanAndThread(
+        db,
+        peerId,
+        ent,
+        latestText,
+        latestTimeStr,
+        Number(dialog.unreadCount || 0),
+        true,
+        latestDate.toISOString()
+      );
+      if (!ensured) continue;
+
+      const activeThreadId = ensured.thread.id;
+      syncedDialogs++;
+
+      for (const m of chronological) {
+        if (!m?.id) continue;
+        const msgId = `tg-mt-${peerId}-${m.id}`;
+        const { data: exists } = await db.from('messages').select('id').eq('id', msgId).maybeSingle();
+        if (exists) continue;
+
+        const mDate = m.date ? new Date(Number(m.date) * 1000) : new Date();
+        const mText = extractMessageText(m);
+        const { error: insErr } = await db.from('messages').insert({
+          id: msgId,
+          chat_id: activeThreadId,
+          sender: m.out ? 'creator' : 'fan',
+          text: mText,
+          timestamp: mDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          status: m.out ? 'delivered' : 'read',
+          created_at: mDate.toISOString(),
+        });
+        if (!insErr) syncedMessages++;
+      }
+    }
+
+    console.log(`[Telegram MTProto] Synced ${syncedDialogs} chats, ${syncedMessages} messages ✅`);
+    return { ok: true, syncedDialogs, syncedMessages };
+  } catch (err: any) {
+    console.warn('[Telegram MTProto] Dialog sync warning:', err?.message || err);
+    return { ok: false, syncedDialogs, syncedMessages };
+  }
+}
+
 function attachMessageHandler(client: any, db: DB) {
   activeDbRef = db;
+  if (handlerAttached) return;
+  handlerAttached = true;
+
   client.addEventHandler(async (event: any) => {
     try {
-      if (!event?.isPrivate) return;
-      const message = event.message;
-      if (!message || message.out) return;
+      const message = event?.message;
+      if (!message) return;
 
-      const sender = await message.getSender().catch(() => null);
-      if (!sender || sender.bot) return;
+      const isPrivate = Boolean(
+        event?.isPrivate ||
+        message?.isPrivate ||
+        message?.peerId?.className === 'PeerUser'
+      );
+      if (!isPrivate) return;
 
-      const senderId = String(sender.id || message.senderId || message.chatId || '').trim();
-      if (!senderId || senderId === '777000') return; // Ignore Telegram system login notices
+      const chatEntity = await message.getChat().catch(() => null);
+      const senderEntity = await message.getSender().catch(() => null);
+      const peerEntity = message.out ? (chatEntity || senderEntity) : (senderEntity || chatEntity);
 
-      const dedupKey = `${senderId}:${message.id}`;
+      if (peerEntity?.bot) return;
+
+      const peerId = String(
+        peerEntity?.id ||
+        message?.peerId?.userId ||
+        message?.chatId ||
+        message?.senderId ||
+        ''
+      ).replace(/^-/, '').trim();
+
+      if (!peerId || peerId === '777000' || (mtSelfId && peerId === mtSelfId)) return;
+
+      const dedupKey = `${peerId}:${message.id}`;
       if (handledMsgIds.has(dedupKey)) return;
       handledMsgIds.add(dedupKey);
       if (handledMsgIds.size > 1000) {
@@ -143,111 +353,42 @@ function attachMessageHandler(client: any, db: DB) {
         if (first) handledMsgIds.delete(first);
       }
 
-      const firstName = sender.firstName || '';
-      const lastName = sender.lastName || '';
-      const fanName = `${firstName} ${lastName}`.trim() || sender.username || `Telegram ${senderId.slice(-4)}`;
-      const fanHandle = sender.username ? `@${sender.username}` : `tg_${senderId}`;
-      const text =
-        message.message ||
-        (message.voice ? '[Nota de voz]' : message.photo ? '[Foto]' : message.video ? '[Video]' : '[Mensaje]');
-
-      const threadId = `tg-${senderId}`;
-      const msgId = `tg-mt-${senderId}-${message.id}`;
+      const text = extractMessageText(message);
+      const msgId = `tg-mt-${peerId}-${message.id}`;
       const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
       // Skip if already stored in DB
       const { data: existingMsg } = await db.from('messages').select('id').eq('id', msgId).maybeSingle();
       if (existingMsg) return;
 
-      // Find or create fan
-      let { data: fan } = await db
-        .from('fans')
-        .select('*')
-        .eq('platform', 'telegram')
-        .or(`phone_or_username.eq.${senderId},handle.eq.${fanHandle}`)
-        .limit(1)
-        .maybeSingle();
+      const isFromCreatorPhone = Boolean(message.out);
+      const ensured = await ensureFanAndThread(
+        db,
+        peerId,
+        peerEntity,
+        text,
+        nowTime,
+        isFromCreatorPhone ? 0 : 1,
+        isFromCreatorPhone
+      );
+      if (!ensured) return;
 
-      if (!fan) {
-        const { data: newFan } = await db
-          .from('fans')
-          .insert({
-            name: fanName,
-            handle: fanHandle,
-            avatar: `https://ui-avatars.com/api/?name=${encodeURIComponent(fanName)}&background=229ed9&color=fff`,
-            platform: 'telegram',
-            phone_or_username: senderId,
-            notes: 'Fan conectado vía Telegram Personal (MTProto)',
-          })
-          .select()
-          .single();
-        fan = newFan;
-      } else if (fan.phone_or_username !== senderId) {
-        await db.from('fans').update({ phone_or_username: senderId }).eq('id', fan.id);
-      }
-
-      if (!fan) return;
-
-      // Find or create thread
-      let { data: thread } = await db.from('threads').select('*').eq('id', threadId).maybeSingle();
-      if (!thread) {
-        const { data: legacyThread } = await db
-          .from('threads')
-          .select('*')
-          .eq('fan_id', fan.id)
-          .eq('platform', 'telegram')
-          .maybeSingle();
-        thread = legacyThread;
-      }
-
-      if (!thread) {
-        const { data: newThread } = await db
-          .from('threads')
-          .insert({
-            id: threadId,
-            fan_id: fan.id,
-            fan_name: fanName,
-            fan_handle: fanHandle,
-            fan_avatar: fan.avatar,
-            platform: 'telegram',
-            attended_by: 'bot',
-            last_message: text,
-            last_message_time: nowTime,
-            unread_count: 1,
-            fan_tier: fan.tier,
-            total_spent: fan.total_spent,
-            is_online: true,
-          })
-          .select()
-          .single();
-        thread = newThread;
-      } else {
-        await db
-          .from('threads')
-          .update({
-            last_message: text,
-            last_message_time: nowTime,
-            unread_count: (thread.unread_count || 0) + 1,
-            is_online: true,
-            updated_at: new Date().toISOString(),
-          })
-          .eq('id', thread.id);
-      }
-
-      if (!thread) return;
+      const { fan, thread, fanName } = ensured;
       const activeThreadId = thread.id;
 
       await db.from('messages').insert({
         id: msgId,
         chat_id: activeThreadId,
-        sender: 'fan',
+        sender: isFromCreatorPhone ? 'creator' : 'fan',
         text,
         timestamp: nowTime,
-        status: 'read',
+        status: isFromCreatorPhone ? 'delivered' : 'read',
       });
 
-      // Auto-reply if attended by bot
-      if (thread.attended_by === 'bot' && text.trim()) {
+      console.log(`[Telegram MTProto] ${isFromCreatorPhone ? 'Outbound' : 'Incoming'} DM synced (${fanName} / ${peerId}): "${text.slice(0, 40)}" ✅`);
+
+      // Auto-reply ONLY for incoming fan messages when attended by bot
+      if (!isFromCreatorPhone && thread.attended_by === 'bot' && text.trim()) {
         const [personaRes, rulesRes, vaultRes, gatewaysRes, historyRes] = await Promise.all([
           db.from('bot_persona').select('*').eq('id', 1).single(),
           db.from('bot_rules').select('*').eq('enabled', true),
@@ -258,6 +399,7 @@ function attachMessageHandler(client: any, db: DB) {
 
         const persona = personaRes.data;
         const delayMs = Math.max(1500, (persona?.human_typing_delay_seconds || 2.5) * 1000);
+        const replyPeer = peerEntity || Number(peerId);
 
         setTimeout(async () => {
           try {
@@ -294,7 +436,7 @@ function attachMessageHandler(client: any, db: DB) {
             try {
               await mtClient.invoke(
                 new Api.messages.SetTyping({
-                  peer: sender,
+                  peer: replyPeer,
                   action: isVoice ? new Api.SendMessageRecordAudioAction({}) : new Api.SendMessageTypingAction({}),
                 })
               );
@@ -304,7 +446,7 @@ function attachMessageHandler(client: any, db: DB) {
             if (isVoice) {
               const tts = await synthesizeTts(reply);
               if (tts.success && tts.audioPath && fs.existsSync(tts.audioPath)) {
-                await mtClient.sendFile(sender, {
+                await mtClient.sendFile(replyPeer, {
                   file: tts.audioPath,
                   voiceNote: true,
                 });
@@ -312,7 +454,7 @@ function attachMessageHandler(client: any, db: DB) {
               }
             }
             if (!sent) {
-              await mtClient.sendMessage(sender, { message: reply });
+              await mtClient.sendMessage(replyPeer, { message: reply });
             }
 
             const botTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -340,7 +482,7 @@ function attachMessageHandler(client: any, db: DB) {
     } catch (e: any) {
       console.error('[Telegram MTProto] Incoming message error:', e?.message || e);
     }
-  }, new NewMessage({ incoming: true }));
+  }, new NewMessage({}));
 }
 
 export async function sendTelegramMtprotoCode(params: {
@@ -405,9 +547,13 @@ async function finalizeMtprotoLogin(
   mtClient = client;
   mtUsername = username;
   mtPhone = phone;
+  mtSelfId = me?.id ? String(me.id) : null;
+  handlerAttached = false;
   pendingAuth = null;
 
   attachMessageHandler(client, db);
+  // Sync recent private dialogs (also initializes GramJS update state for live DMs)
+  await syncRecentTelegramMtprotoDialogs(db, 12, 10);
 
   const storedConfig: MtprotoStoredConfig = {
     type: 'mtproto',
@@ -538,8 +684,12 @@ export async function startTelegramMtproto(config: MtprotoStoredConfig, db: DB):
     mtClient = client;
     mtUsername = me?.username ? `@${me.username}` : config.username || config.phone || null;
     mtPhone = config.phone || null;
+    mtSelfId = me?.id ? String(me.id) : null;
+    handlerAttached = false;
 
     attachMessageHandler(client, db);
+    // Warm dialogs + import recent DMs so live updates fire reliably
+    syncRecentTelegramMtprotoDialogs(db, 12, 10).catch(() => {});
     await updateTelegramChannelRow(db, {
       status: 'connected',
       sync_type: 'MTProto (Cuenta Personal)',
@@ -570,6 +720,8 @@ export async function disconnectTelegramMtproto(db?: DB) {
   }
   mtUsername = null;
   mtPhone = null;
+  mtSelfId = null;
+  handlerAttached = false;
   activeDbRef = null;
 
   if (db) {

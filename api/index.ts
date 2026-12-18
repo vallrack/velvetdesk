@@ -419,6 +419,11 @@ app.post(['/api/channels/:id/refresh', '/channels/:id/refresh'], async (req: Req
                 detectedUsername = String(stJson.username);
               }
             }
+            // Trigger sync of recent private chats & wake up GramJS update loop
+            await fetch(`${WHATSAPP_DAEMON_URL}/api/channels/telegram/mtproto/sync`, {
+              method: 'POST',
+              signal: AbortSignal.timeout(15000),
+            }).catch(() => {});
           } catch {
             isConnected = ch?.status === 'connected';
           }
@@ -750,7 +755,7 @@ app.get(['/api/threads', '/threads'], async (req: Request, res: Response) => {
   if (db) {
     const from = (page - 1) * limit;
     const to = from + limit - 1;
-    const { data, count, error } = await db.from('threads').select('*', { count: 'exact' }).order('last_message_time', { ascending: false }).range(from, to);
+    const { data, count, error } = await db.from('threads').select('*', { count: 'exact' }).order('updated_at', { ascending: false }).range(from, to);
     if (!error) {
       return res.json({ data: data || [], total: count || 0, page, limit });
     }
@@ -2212,6 +2217,15 @@ app.post(['/api/channels/telegram/mtproto/verify-code', '/channels/telegram/mtpr
 app.post(['/api/channels/telegram/mtproto/verify-password', '/channels/telegram/mtproto/verify-password'], async (req: Request, res: Response) => {
   try {
     const { status, data } = await proxyTelegramMtproto('verify-password', 'POST', req.body);
+    return res.status(status).json(data);
+  } catch (e: any) {
+    return res.status(503).json({ ok: false, error: e.message });
+  }
+});
+
+app.post(['/api/channels/telegram/mtproto/sync', '/channels/telegram/mtproto/sync'], async (_req: Request, res: Response) => {
+  try {
+    const { status, data } = await proxyTelegramMtproto('sync', 'POST', {});
     return res.status(status).json(data);
   } catch (e: any) {
     return res.status(503).json({ ok: false, error: e.message });

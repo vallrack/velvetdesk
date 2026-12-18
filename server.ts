@@ -42,6 +42,7 @@ import {
   sendTelegramMtprotoCode,
   verifyTelegramMtprotoCode,
   verifyTelegramMtprotoPassword,
+  syncRecentTelegramMtprotoDialogs,
 } from './src/integrations/telegramMtproto.js';
 import { startWhatsAppBot, getWhatsAppQR, stopWhatsAppBot, disconnectWhatsApp, sendWhatsAppMessage, isWhatsAppConnected, getWhatsAppUser, isWhatsAppStarting, requestWhatsAppPairingCode } from './src/integrations/whatsapp.js';
 import { startFanslyPoller, stopFanslyPoller, disconnectFansly } from './src/integrations/fansly.js';
@@ -430,10 +431,23 @@ async function startServer() {
         }
         latencyMs = isReallyConnected ? Date.now() - t0 + 10 : 0;
         break;
-      case 'telegram':
+      case 'telegram': {
+        if (!isTelegramMtprotoConnected() && !isTelegramConnected()) {
+          const { data: tgCh } = await database.from('channels').select('session_cookie, api_key_or_token').eq('id', 'telegram').maybeSingle();
+          const mtCfg = parseMtprotoConfig(decryptSecret(tgCh?.session_cookie || ''));
+          if (mtCfg) {
+            await startTelegramMtproto(mtCfg, database);
+          } else if (tgCh?.api_key_or_token) {
+            await startTelegramBot(decryptSecret(tgCh.api_key_or_token), database);
+          }
+        }
+        if (isTelegramMtprotoConnected()) {
+          await syncRecentTelegramMtprotoDialogs(database, 12, 10).catch(() => {});
+        }
         isReallyConnected = isTelegramConnected() || isTelegramMtprotoConnected();
         latencyMs = isReallyConnected ? Date.now() - t0 + 12 : 0;
         break;
+      }
       case 'onlyfans': {
         const { data: ch } = await database
           .from('channels')
@@ -1617,6 +1631,19 @@ Devuelve JSON: { "intent": "BUY_PPV|CUSTOM_REQUEST|PRICE_INQUIRY|CASUAL_CHAT|FRE
       console.error('[Telegram MTProto verify-password Error]:', err.message);
       res.status(400).json({ ok: false, error: err.message || 'Contraseña 2FA de Telegram incorrecta.' });
     }
+  });
+
+  app.post('/api/channels/telegram/mtproto/sync', async (_req, res) => {
+    const database = requireDb(res); if (!database) return;
+    if (!isTelegramMtprotoConnected()) {
+      const { data: tgCh } = await database.from('channels').select('session_cookie').eq('id', 'telegram').maybeSingle();
+      const mtCfg = parseMtprotoConfig(decryptSecret(tgCh?.session_cookie || ''));
+      if (mtCfg) {
+        await startTelegramMtproto(mtCfg, database);
+      }
+    }
+    const result = await syncRecentTelegramMtprotoDialogs(database, 12, 10);
+    res.json(result);
   });
 
   app.post('/api/channels/telegram/send', async (req, res) => {
