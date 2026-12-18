@@ -54,10 +54,28 @@ export function decryptSecret(cipherText: string): string {
   }
 }
 
+function cleanEnvVal(v?: string): string {
+  return (v || '').trim().replace(/^["']+|["']+$/g, '').trim();
+}
+
 // Supabase client (if configured in Vercel environment variables)
-const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '';
-const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_ANON_KEY || '';
-const db = supabaseUrl && supabaseServiceKey ? createClient(supabaseUrl, supabaseServiceKey) : null;
+const rawSupabaseUrl = cleanEnvVal(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL);
+const supabaseUrl = rawSupabaseUrl && !rawSupabaseUrl.includes('xxxxxxxxxxxx') && !rawSupabaseUrl.includes('placeholder')
+  ? rawSupabaseUrl.replace(/\/+$/, '')
+  : '';
+const supabaseServiceKey = cleanEnvVal(process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_ANON_KEY);
+let supabaseHost = '';
+try {
+  if (supabaseUrl) supabaseHost = new URL(supabaseUrl).host;
+} catch {
+  supabaseHost = rawSupabaseUrl ? `(URL inválida: ${rawSupabaseUrl.slice(0, 40)})` : '';
+}
+let db: ReturnType<typeof createClient> | null = null;
+try {
+  db = supabaseUrl && supabaseServiceKey ? createClient(supabaseUrl, supabaseServiceKey) : null;
+} catch {
+  db = null;
+}
 
 // Auto-initialize Supabase Storage Bucket for Vault Media if missing
 if (db) {
@@ -92,12 +110,33 @@ const WHATSAPP_DAEMON_URL = (
 ).replace(/\/$/, '');
 
 // ── Health check ─────────────────────────────────────────────────────────────
-app.get(['/api/health', '/health'], (_req: Request, res: Response) => {
+app.get(['/api/health', '/health'], async (_req: Request, res: Response) => {
+  let supabaseReachable = false;
+  let supabaseError: string | null = null;
+
+  if (db) {
+    try {
+      const { error } = await db.from('channels').select('id').limit(1);
+      if (error) {
+        supabaseError = [error.message, (error as any).details].filter(Boolean).join(' — ');
+      } else {
+        supabaseReachable = true;
+      }
+    } catch (e: any) {
+      supabaseError = [e?.message, e?.cause?.code, e?.cause?.message].filter(Boolean).join(' — ');
+    }
+  } else {
+    supabaseError = rawSupabaseUrl ? `URL de Supabase inválida o incompleta (${supabaseHost || 'vacía'})` : 'Falta SUPABASE_URL';
+  }
+
   res.json({
     status: 'ok',
     hasGeminiKey: Boolean(apiKey),
     hasSupabase: Boolean(db),
-    hasServiceRoleKey: Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY),
+    hasServiceRoleKey: Boolean(cleanEnvVal(process.env.SUPABASE_SERVICE_ROLE_KEY)),
+    supabaseHost: supabaseHost || null,
+    supabaseReachable,
+    supabaseError,
     whatsappDaemonUrl: WHATSAPP_DAEMON_URL,
     timestamp: new Date().toISOString(),
   });
@@ -289,9 +328,10 @@ app.patch(['/api/channels/:id/credentials', '/channels/:id/credentials'], async 
 
   const { data, error } = await upsertChannelRow(id, updateFields);
   if (error || !data) {
-    console.error(`[Channels] Failed to save credentials for ${id}:`, error?.message);
+    const detail = [(error as any)?.message, (error as any)?.details, (error as any)?.cause?.code].filter(Boolean).join(' | ');
+    console.error(`[Channels] Failed to save credentials for ${id}:`, detail);
     return res.status(500).json({
-      error: `No se pudo guardar la sesión de ${id} en Supabase (${error?.message || 'Error RLS — verifica SUPABASE_SERVICE_ROLE_KEY en Vercel'}).`,
+      error: `No se pudo guardar la sesión de ${id} en Supabase (${detail || 'Error de conexión'}). Host: ${supabaseHost || 'no configurado'}`,
     });
   }
 

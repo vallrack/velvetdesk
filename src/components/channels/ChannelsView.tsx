@@ -67,9 +67,11 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
       .then((h) => {
         if (!h) return;
         if (h.hasSupabase === false) {
-          setHealthWarning('Supabase no está configurado en el servidor (faltan SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY). Los canales se reiniciarán al recargar.');
+          setHealthWarning(`Supabase no está configurado correctamente en Vercel (${h.supabaseError || 'faltan SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY'}).`);
         } else if (h.hasServiceRoleKey === false) {
-          setHealthWarning('Falta SUPABASE_SERVICE_ROLE_KEY en las variables de entorno del servidor (Vercel). Sin esta clave, Supabase bloquea el guardado de sesiones.');
+          setHealthWarning('Falta SUPABASE_SERVICE_ROLE_KEY en las variables de entorno de Vercel. Sin esta clave, Supabase bloquea el guardado de sesiones.');
+        } else if (h.supabaseReachable === false) {
+          setHealthWarning(`Vercel no puede conectar con Supabase (${h.supabaseHost || 'host desconocido'}): ${h.supabaseError || 'Proyecto pausado o URL inválida — revisa tu proyecto en supabase.com'}.`);
         }
       })
       .catch(() => {});
