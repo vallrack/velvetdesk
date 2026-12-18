@@ -6,8 +6,8 @@
  */
 import { createClient } from '@supabase/supabase-js';
 
-const rawUrl = import.meta.env.VITE_SUPABASE_URL;
-const rawAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
+const rawUrl = (import.meta.env.VITE_SUPABASE_URL || '').trim().replace(/^["']+|["']+$/g, '');
+const rawAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim().replace(/^["']+|["']+$/g, '');
 
 export const isSupabaseConfigured = Boolean(
   rawUrl &&
@@ -17,12 +17,30 @@ export const isSupabaseConfigured = Boolean(
 );
 
 // Fallback to valid URL structure so createClient never throws Uncaught Error
-const supabaseUrl = isSupabaseConfigured ? rawUrl! : 'https://placeholder-velvetdesk.supabase.co';
-const supabaseAnonKey = isSupabaseConfigured ? rawAnonKey! : 'placeholder-anon-key';
+const supabaseUrl = isSupabaseConfigured ? rawUrl : 'https://placeholder-velvetdesk.supabase.co';
+const supabaseAnonKey = isSupabaseConfigured ? rawAnonKey : 'placeholder-anon-key';
 
-export const authClient = createClient(supabaseUrl, supabaseAnonKey);
+export const authClient = createClient(supabaseUrl, supabaseAnonKey, {
+  auth: {
+    persistSession: true,
+    autoRefreshToken: true,
+    detectSessionInUrl: true,
+    storageKey: 'velvetdesk-supabase-auth',
+  },
+});
 
 const LOCAL_STORAGE_KEY = 'velvetdesk_admin_session';
+
+function getStoredAdminUser(): AuthUser | null {
+  if (typeof localStorage === 'undefined') return null;
+  const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
 
 export interface AuthUser {
   id: string;
@@ -46,14 +64,8 @@ export async function getAccessToken(): Promise<string | null> {
 
 // ── Get current logged-in user ───────────────────────────────────────────────
 export async function getCurrentUser(): Promise<AuthUser | null> {
-  if (typeof localStorage !== 'undefined') {
-    const localSession = localStorage.getItem(LOCAL_STORAGE_KEY);
-    if (localSession) {
-      try {
-        return JSON.parse(localSession);
-      } catch {}
-    }
-  }
+  const localAdmin = getStoredAdminUser();
+  if (localAdmin) return localAdmin;
 
   if (!isSupabaseConfigured) {
     // When running in preview mode or when env vars aren't set in Vercel,
@@ -65,6 +77,16 @@ export async function getCurrentUser(): Promise<AuthUser | null> {
     };
   }
   try {
+    const { data: sessionData } = await authClient.auth.getSession();
+    const sessionUser = sessionData.session?.user;
+    if (sessionUser) {
+      return {
+        id: sessionUser.id,
+        email: sessionUser.email || '',
+        role: sessionUser.user_metadata?.role || 'admin',
+      };
+    }
+
     const { data } = await authClient.auth.getUser();
     if (!data.user) return null;
     return {
@@ -196,15 +218,23 @@ export function onAuthStateChange(callback: (user: AuthUser | null) => void) {
   if (!isSupabaseConfigured) {
     return { data: { subscription: { unsubscribe: () => {} } } };
   }
-  return authClient.auth.onAuthStateChange((_event, session) => {
+  return authClient.auth.onAuthStateChange((event, session) => {
     if (session?.user) {
       callback({
         id: session.user.id,
         email: session.user.email || '',
         role: session.user.user_metadata?.role || 'creator',
       });
-    } else {
-      callback(null);
+      return;
     }
+
+    // Preserve local admin session when Supabase emits INITIAL_SESSION with null
+    const localAdmin = getStoredAdminUser();
+    if (localAdmin && event !== 'SIGNED_OUT') {
+      callback(localAdmin);
+      return;
+    }
+
+    callback(null);
   });
 }
