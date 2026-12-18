@@ -357,14 +357,32 @@ async function startServer() {
     if (encryptedToken !== undefined) updatePayload.api_key_or_token = encryptedToken;
     if (encryptedCookie !== undefined) updatePayload.session_cookie = encryptedCookie;
 
-    const { data, error } = await database
+    const { data: existingRows, error: updErr } = await database
       .from('channels')
       .update(updatePayload)
       .eq('id', id)
-      .select()
-      .single();
+      .select();
 
-    if (error) return res.status(500).json({ error: error.message });
+    let data = existingRows && existingRows.length > 0 ? existingRows[0] : null;
+    let error = updErr;
+
+    if (!error && !data) {
+      const upRes = await database
+        .from('channels')
+        .upsert({
+          id,
+          name: id.charAt(0).toUpperCase() + id.slice(1),
+          sync_type: id === 'whatsapp' ? 'Baileys Multi-Device (QR)' : 'API / Session Token',
+          auth_method: id === 'whatsapp' ? 'qr_code' : 'session_cookie',
+          ...updatePayload,
+        })
+        .select()
+        .single();
+      data = upRes.data;
+      error = upRes.error;
+    }
+
+    if (error || !data) return res.status(500).json({ error: error?.message || 'Error guardando canal' });
 
     // Restart channel integration if now connected
     if (status === 'connected') {
@@ -385,12 +403,19 @@ async function startServer() {
 
     // Verify real connectivity per channel type
     let isReallyConnected = false;
+    let isReconnecting = false;
     let latencyMs = 0;
     const t0 = Date.now();
 
     switch (id) {
       case 'whatsapp':
         isReallyConnected = isWhatsAppConnected();
+        if (!isReallyConnected) {
+          if (!isWhatsAppStarting() && !getWhatsAppQR()) {
+            startWhatsAppBot(database).catch(() => {});
+          }
+          isReconnecting = isWhatsAppStarting();
+        }
         latencyMs = isReallyConnected ? Date.now() - t0 + 10 : 0;
         break;
       case 'telegram':
@@ -398,24 +423,41 @@ async function startServer() {
         latencyMs = isReallyConnected ? Date.now() - t0 + 12 : 0;
         break;
       case 'onlyfans': {
-        const { data: ch } = await database.from('channels').select('status, session_cookie, api_key_or_token').eq('id', id).single();
+        const { data: ch } = await database
+          .from('channels')
+          .select('status, session_cookie, api_key_or_token, credential_info, account_username')
+          .eq('id', id)
+          .single();
         const plainCookie = decryptSecret(ch?.session_cookie || '');
         const plainToken = decryptSecret(ch?.api_key_or_token || '');
-        isReallyConnected = ch?.status === 'connected' && Boolean(plainCookie || plainToken);
+        isReallyConnected =
+          ch?.status === 'connected' &&
+          Boolean(plainCookie || plainToken || ch?.credential_info || ch?.account_username);
         latencyMs = isReallyConnected ? Date.now() - t0 + 25 : 0;
         break;
       }
       default: {
-        // For API-based pollers: try to verify by checking DB status
-        const { data: ch } = await database.from('channels').select('status, api_key_or_token').eq('id', id).single();
+        // For API/cookie-based pollers: verify by checking DB status + credentials
+        const { data: ch } = await database
+          .from('channels')
+          .select('status, api_key_or_token, session_cookie, credential_info')
+          .eq('id', id)
+          .single();
         const plainToken = decryptSecret(ch?.api_key_or_token || '');
-        isReallyConnected = ch?.status === 'connected' && Boolean(plainToken);
+        const plainCookie = decryptSecret(ch?.session_cookie || '');
+        isReallyConnected =
+          ch?.status === 'connected' &&
+          Boolean(plainToken || plainCookie || ch?.credential_info);
         latencyMs = isReallyConnected ? Date.now() - t0 + 30 : 0;
       }
     }
 
-    const newStatus = isReallyConnected ? 'connected' : 'action_required';
-    const syncTime = isReallyConnected ? 'Hace unos segundos' : 'Sin conexión';
+    const newStatus = isReallyConnected ? 'connected' : isReconnecting ? 'reconnecting' : 'action_required';
+    const syncTime = isReallyConnected
+      ? 'Hace unos segundos'
+      : isReconnecting
+        ? 'Reconectando sesión...'
+        : 'Sin conexión';
 
     const { data, error } = await database
       .from('channels')
@@ -1543,16 +1585,17 @@ Devuelve JSON: { "intent": "BUY_PPV|CUSTOM_REQUEST|PRICE_INQUIRY|CASUAL_CHAT|FRE
     const tokenPayload = sessionCookie || `of_2fa_verified_${cleanCode}_${Date.now()}`;
 
     if (db) {
-      await db.from('channels').update({
+      const updateFields: Record<string, any> = {
         status: 'connected',
         credential_info: `2FA Verificado (${accountEmail})`,
         account_username: accountEmail,
         session_cookie: encryptSecret(tokenPayload),
-        api_key_or_token: xBcToken ? encryptSecret(xBcToken) : null,
         last_sync_time: 'Sesión 2FA activa',
         latency_ms: 48,
         updated_at: new Date().toISOString(),
-      }).eq('id', 'onlyfans');
+      };
+      if (xBcToken) updateFields.api_key_or_token = encryptSecret(xBcToken);
+      await db.from('channels').update(updateFields).eq('id', 'onlyfans');
     }
     if (sessionId) pending2faSessions.delete(sessionId);
     res.json({

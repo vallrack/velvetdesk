@@ -194,12 +194,16 @@ export const ChannelAuthModal: React.FC<ChannelAuthModalProps> = ({
       credInfo = usernameOrEmail ? `Usuario: ${usernameOrEmail}` : 'Sesión Activa Sincronizada';
     }
 
+    const cleanApiToken = apiToken && !apiToken.startsWith('••••') ? apiToken : undefined;
+    const rawCookie = sessionCookie || (activePlatform === 'manyvids' || activePlatform === 'pornhub' || activePlatform === 'onlyfans' ? password : undefined);
+    const cleanSessionCookie = rawCookie && !rawCookie.startsWith('••••') ? rawCookie : undefined;
+
     onSaveCredentials(activePlatform, {
       credentialInfo: credInfo,
       accountUsername: activePlatform === 'whatsapp' ? (waPhone || '') : (usernameOrEmail || '@velvet_creator'),
       status: 'connected',
-      apiKeyOrToken: apiToken || undefined,
-      sessionCookie: sessionCookie || (activePlatform === 'manyvids' || activePlatform === 'pornhub' || activePlatform === 'onlyfans' ? password : undefined),
+      apiKeyOrToken: cleanApiToken,
+      sessionCookie: cleanSessionCookie,
     });
 
     setTimeout(() => {
@@ -794,7 +798,6 @@ export const ChannelAuthModal: React.FC<ChannelAuthModalProps> = ({
                                 credentialInfo: data.credentialInfo,
                                 accountUsername: data.accountUsername,
                                 status: 'connected',
-                                sessionCookie: `of_2fa_${of2faCode.trim()}`,
                               });
                             } else {
                               setOfStatusMsg({ ok: false, text: data.error || 'Código inválido' });

@@ -55,10 +55,25 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [pendingRelays, setPendingRelays] = useState<any[]>([]);
   const [copiedRelayCode, setCopiedRelayCode] = useState<string | null>(null);
+  const [healthWarning, setHealthWarning] = useState<string | null>(null);
 
   const clientInviteUrl = `${
     typeof window !== 'undefined' ? window.location.origin : 'https://velvetdesk.app'
   }/conectar?client=${encodeURIComponent(inviteClientName.trim() || 'Creadora')}`;
+
+  useEffect(() => {
+    fetch('/api/health')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((h) => {
+        if (!h) return;
+        if (h.hasSupabase === false) {
+          setHealthWarning('Supabase no está configurado en el servidor (faltan SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY). Los canales se reiniciarán al recargar.');
+        } else if (h.hasServiceRoleKey === false) {
+          setHealthWarning('Falta SUPABASE_SERVICE_ROLE_KEY en las variables de entorno del servidor (Vercel). Sin esta clave, Supabase bloquea el guardado de sesiones.');
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     const pollRelays = async () => {
@@ -155,6 +170,12 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
       </div>
 
       <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6">
+        {healthWarning && (
+          <div className="p-3.5 rounded-2xl bg-amber-950/40 border border-amber-500/40 flex items-start gap-2.5 text-xs text-amber-200">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <span>{healthWarning}</span>
+          </div>
+        )}
         {/* Zero-Friction Client Onboarding Link Generator */}
         <div className="bg-gradient-to-r from-pink-950/40 via-slate-900 to-purple-950/40 border border-pink-500/30 rounded-2xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 shadow-lg">
           <div className="space-y-1">
@@ -282,15 +303,27 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
                       className={`flex items-center gap-1.5 text-[11px] font-semibold font-mono px-2.5 py-1 rounded-full border ${
                         ch.status === 'connected'
                           ? 'text-emerald-400 bg-emerald-500/10 border-emerald-500/20'
-                          : 'text-amber-400 bg-amber-500/10 border-amber-500/20'
+                          : ch.status === 'reconnecting'
+                            ? 'text-sky-400 bg-sky-500/10 border-sky-500/20'
+                            : 'text-amber-400 bg-amber-500/10 border-amber-500/20'
                       }`}
                     >
                       <span
                         className={`w-2 h-2 rounded-full ${
-                          ch.status === 'connected' ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'
+                          ch.status === 'connected'
+                            ? 'bg-emerald-400 animate-pulse'
+                            : ch.status === 'reconnecting'
+                              ? 'bg-sky-400 animate-pulse'
+                              : 'bg-amber-400'
                         }`}
                       />
-                      {ch.status === 'connected' ? 'EN LÍNEA' : 'DESCONECTADO'}
+                      {ch.status === 'connected'
+                        ? 'EN LÍNEA'
+                        : ch.status === 'reconnecting'
+                          ? 'RECONECTANDO'
+                          : ch.status === 'action_required'
+                            ? 'REVISAR SESIÓN'
+                            : 'DESCONECTADO'}
                     </span>
                   </div>
 
@@ -361,7 +394,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
                   </button>
 
                   <div className="flex items-center gap-1.5">
-                    {ch.status === 'connected' && onDisconnectChannel && (
+                    {(ch.status === 'connected' || ch.status === 'reconnecting' || ch.status === 'action_required') && onDisconnectChannel && (
                       <button
                         onClick={async () => {
                           if (window.confirm(`¿Desvincular ${ch.name} y borrar sesión del servidor?`)) {

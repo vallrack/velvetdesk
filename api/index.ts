@@ -84,27 +84,86 @@ if (apiKey) {
   });
 }
 
+const WHATSAPP_DAEMON_URL = (
+  process.env.WHATSAPP_DAEMON_URL ||
+  process.env.RENDER_EXTERNAL_URL ||
+  process.env.RENDER_URL ||
+  'https://velvetdesk-daemon.onrender.com'
+).replace(/\/$/, '');
+
 // ── Health check ─────────────────────────────────────────────────────────────
 app.get(['/api/health', '/health'], (_req: Request, res: Response) => {
   res.json({
     status: 'ok',
     hasGeminiKey: Boolean(apiKey),
     hasSupabase: Boolean(db),
+    hasServiceRoleKey: Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY),
+    whatsappDaemonUrl: WHATSAPP_DAEMON_URL,
     timestamp: new Date().toISOString(),
   });
 });
 
 // ── Channels ─────────────────────────────────────────────────────────────────
 const DEFAULT_CHANNELS = [
-  { id: 'onlyfans', name: 'OnlyFans', icon_name: 'Heart', color: '#00aff0', bg_color: 'rgba(0,175,240,0.15)', status: 'disconnected', sync_type: 'api', latency_ms: 90, last_sync_time: 'Nunca' },
-  { id: 'fansly', name: 'Fansly', icon_name: 'Flame', color: '#06b6d4', bg_color: 'rgba(6,182,212,0.15)', status: 'disconnected', sync_type: 'api', latency_ms: 85, last_sync_time: 'Nunca' },
-  { id: 'telegram', name: 'Telegram', icon_name: 'Send', color: '#229ed9', bg_color: 'rgba(34,158,217,0.15)', status: 'disconnected', sync_type: 'bot_token', latency_ms: 120, last_sync_time: 'Nunca' },
-  { id: 'whatsapp', name: 'WhatsApp', icon_name: 'MessageCircle', color: '#25d366', bg_color: 'rgba(37,211,102,0.15)', status: 'disconnected', sync_type: 'qr', latency_ms: 95, last_sync_time: 'Nunca' },
-  { id: 'manyvids', name: 'ManyVids', icon_name: 'Film', color: '#e91e63', bg_color: 'rgba(233,30,99,0.15)', status: 'disconnected', sync_type: 'session_cookie', latency_ms: 140, last_sync_time: 'Nunca' },
-  { id: 'pornhub', name: 'Pornhub', icon_name: 'Video', color: '#ff9900', bg_color: 'rgba(255,153,0,0.15)', status: 'disconnected', sync_type: 'session_cookie', latency_ms: 160, last_sync_time: 'Nunca' },
-  { id: 'scatbook', name: 'Scatbook', icon_name: 'BookOpen', color: '#8b5cf6', bg_color: 'rgba(139,92,246,0.15)', status: 'disconnected', sync_type: 'api', latency_ms: 110, last_sync_time: 'Nunca' },
-  { id: 'vipweb', name: 'VIPweb', icon_name: 'Globe', color: '#ec4899', bg_color: 'rgba(236,72,153,0.15)', status: 'disconnected', sync_type: 'api', latency_ms: 105, last_sync_time: 'Nunca' },
+  { id: 'onlyfans', name: 'OnlyFans', icon_name: 'Heart', color: '#00aff0', bg_color: 'rgba(0,175,240,0.15)', status: 'disconnected', sync_type: 'API / Session Token', latency_ms: 90, last_sync_time: 'Nunca' },
+  { id: 'fansly', name: 'Fansly', icon_name: 'Flame', color: '#06b6d4', bg_color: 'rgba(6,182,212,0.15)', status: 'disconnected', sync_type: 'API Oficial', latency_ms: 85, last_sync_time: 'Nunca' },
+  { id: 'telegram', name: 'Telegram', icon_name: 'Send', color: '#229ed9', bg_color: 'rgba(34,158,217,0.15)', status: 'disconnected', sync_type: 'Telegram Bot API', latency_ms: 120, last_sync_time: 'Nunca' },
+  { id: 'whatsapp', name: 'WhatsApp', icon_name: 'MessageCircle', color: '#25d366', bg_color: 'rgba(37,211,102,0.15)', status: 'disconnected', sync_type: 'Baileys Multi-Device (QR)', latency_ms: 95, last_sync_time: 'Nunca' },
+  { id: 'manyvids', name: 'ManyVids', icon_name: 'Film', color: '#e91e63', bg_color: 'rgba(233,30,99,0.15)', status: 'disconnected', sync_type: 'Session Cookie / Scraper', latency_ms: 140, last_sync_time: 'Nunca' },
+  { id: 'pornhub', name: 'Pornhub', icon_name: 'PlaySquare', color: '#ff9900', bg_color: 'rgba(255,153,0,0.15)', status: 'disconnected', sync_type: 'Session Cookie / Scraper', latency_ms: 160, last_sync_time: 'Nunca' },
+  { id: 'scatbook', name: 'Scatbook', icon_name: 'Radio', color: '#8b5cf6', bg_color: 'rgba(139,92,246,0.15)', status: 'disconnected', sync_type: 'API Token', latency_ms: 110, last_sync_time: 'Nunca' },
+  { id: 'vipweb', name: 'VIPweb', icon_name: 'Crown', color: '#eab308', bg_color: 'rgba(234,179,8,0.15)', status: 'disconnected', sync_type: 'API + Credentials', latency_ms: 105, last_sync_time: 'Nunca' },
 ];
+
+async function upsertChannelRow(id: string, fields: Record<string, any>) {
+  if (!db) {
+    return { data: null, error: new Error('Supabase no configurado en el servidor (faltan SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY).') };
+  }
+  const cleanId = String(id).toLowerCase();
+  const payload = { ...fields, updated_at: new Date().toISOString() };
+  const { data: updatedRows, error: updErr } = await db
+    .from('channels')
+    .update(payload)
+    .eq('id', cleanId)
+    .select();
+
+  if (updErr) {
+    return { data: null, error: updErr };
+  }
+  if (updatedRows && updatedRows.length > 0) {
+    return { data: updatedRows[0], error: null };
+  }
+
+  const base = DEFAULT_CHANNELS.find((c) => c.id === cleanId) || {
+    id: cleanId,
+    name: cleanId,
+    icon_name: 'Globe',
+    color: '#888888',
+    bg_color: 'rgba(136,136,136,0.15)',
+    status: 'disconnected',
+    sync_type: 'API',
+    latency_ms: 0,
+    last_sync_time: 'Nunca',
+  };
+
+  const { data: inserted, error: insErr } = await db
+    .from('channels')
+    .upsert({
+      id: cleanId,
+      name: base.name,
+      icon_name: base.icon_name,
+      color: base.color,
+      bg_color: base.bg_color,
+      sync_type: base.sync_type,
+      auth_method: cleanId === 'whatsapp' ? 'qr_code' : cleanId === 'onlyfans' ? 'session_cookie' : 'api_token',
+      credential_info: '',
+      ...payload,
+    })
+    .select()
+    .single();
+
+  return { data: inserted, error: insErr };
+}
 
 app.get(['/api/channels', '/channels'], async (_req: Request, res: Response) => {
   if (db) {
@@ -114,56 +173,58 @@ app.get(['/api/channels', '/channels'], async (_req: Request, res: Response) => 
         db.from('threads').select('platform, unread_count, total_spent'),
         db.from('purchase_records').select('platform, amount'),
       ]);
-      const dbChannels = chRes.data || [];
-      const threads = thRes.data || [];
-      const purchases = purRes.data || [];
+      if (chRes.error) {
+        console.warn('[Channels] DB channels error:', chRes.error.message);
+      } else {
+        const dbChannels = chRes.data || [];
+        const threads = thRes.data || [];
+        const purchases = purRes.data || [];
 
-      // Ensure all DEFAULT_CHANNELS (including OnlyFans) are present
-      const channelMap = new Map<string, any>();
-      DEFAULT_CHANNELS.forEach((dc) => channelMap.set(dc.id.toLowerCase(), { ...dc }));
-      dbChannels.forEach((dbc: any) => {
-        const id = (dbc.id || '').toLowerCase();
-        channelMap.set(id, { ...(channelMap.get(id) || {}), ...dbc });
-      });
-      const base = Array.from(channelMap.values());
+        const channelMap = new Map<string, any>();
+        DEFAULT_CHANNELS.forEach((dc) => channelMap.set(dc.id.toLowerCase(), { ...dc }));
+        dbChannels.forEach((dbc: any) => {
+          const id = (dbc.id || '').toLowerCase();
+          channelMap.set(id, { ...(channelMap.get(id) || {}), ...dbc });
+        });
+        const base = Array.from(channelMap.values());
 
-      // Auto-insert missing channels (like OnlyFans) to Supabase in background
-      const missing = DEFAULT_CHANNELS.filter(dc => !dbChannels.some((dbc: any) => (dbc.id || '').toLowerCase() === dc.id));
-      if (missing.length > 0) {
-        db.from('channels').upsert(missing.map(m => ({
-          id: m.id,
-          name: m.name,
-          icon_name: m.icon_name,
-          color: m.color,
-          bg_color: m.bg_color,
-          status: 'disconnected',
-          sync_type: m.sync_type,
-          last_sync_time: 'Nunca',
-          credential_info: '',
-          auth_method: 'session_cookie',
-        }))).then(() => {}, () => {});
+        const missing = DEFAULT_CHANNELS.filter(dc => !dbChannels.some((dbc: any) => (dbc.id || '').toLowerCase() === dc.id));
+        if (missing.length > 0) {
+          await db.from('channels').upsert(missing.map(m => ({
+            id: m.id,
+            name: m.name,
+            icon_name: m.icon_name,
+            color: m.color,
+            bg_color: m.bg_color,
+            status: 'disconnected',
+            sync_type: m.sync_type,
+            last_sync_time: 'Nunca',
+            credential_info: '',
+            auth_method: m.id === 'whatsapp' ? 'qr_code' : m.id === 'onlyfans' ? 'session_cookie' : 'api_token',
+          }))).then(() => {}, () => {});
+        }
+        const enriched = base.map((ch: any) => {
+          const chId = ch.id?.toLowerCase();
+          const chThreads = threads.filter((t: any) => t.platform?.toLowerCase() === chId);
+          const chPurchases = purchases.filter((p: any) => p.platform?.toLowerCase() === chId);
+          const activeChats = chThreads.length;
+          const unreadTotal = chThreads.reduce((s: number, t: any) => s + (Number(t.unread_count) || 0), 0);
+          const purRev = chPurchases.reduce((s: number, p: any) => s + (Number(p.amount) || 0), 0);
+          const thRev = chThreads.reduce((s: number, t: any) => s + (Number(t.total_spent) || 0), 0);
+          const todayRev = Math.max(purRev, thRev, Number(ch.today_revenue) || 0);
+
+          return {
+            ...ch,
+            api_key_or_token: ch.api_key_or_token ? '••••••••' : null,
+            session_cookie: ch.session_cookie ? '••••••••' : null,
+            has_credentials: Boolean(ch.api_key_or_token || ch.session_cookie || ch.credential_info),
+            active_chats_count: activeChats,
+            unread_total: unreadTotal,
+            today_revenue: todayRev,
+          };
+        });
+        return res.json(enriched);
       }
-      const enriched = base.map((ch: any) => {
-        const chId = ch.id?.toLowerCase();
-        const chThreads = threads.filter((t: any) => t.platform?.toLowerCase() === chId);
-        const chPurchases = purchases.filter((p: any) => p.platform?.toLowerCase() === chId);
-        const activeChats = chThreads.length;
-        const unreadTotal = chThreads.reduce((s: number, t: any) => s + (Number(t.unread_count) || 0), 0);
-        const purRev = chPurchases.reduce((s: number, p: any) => s + (Number(p.amount) || 0), 0);
-        const thRev = chThreads.reduce((s: number, t: any) => s + (Number(t.total_spent) || 0), 0);
-        const todayRev = Math.max(purRev, thRev, Number(ch.today_revenue) || 0);
-
-        return {
-          ...ch,
-          api_key_or_token: ch.api_key_or_token ? '••••••••' : null,
-          session_cookie: ch.session_cookie ? '••••••••' : null,
-          has_credentials: Boolean(ch.api_key_or_token || ch.session_cookie || ch.credential_info),
-          active_chats_count: activeChats,
-          unread_total: unreadTotal,
-          today_revenue: todayRev,
-        };
-      });
-      return res.json(enriched);
     } catch (e) {
       console.warn('[Channels] DB query failed, returning clean default:', e);
     }
@@ -179,14 +240,13 @@ app.patch(['/api/channels/:id/credentials', '/channels/:id/credentials'], async 
   let latencyMs = 65;
 
   // Real-time verification for Telegram bot token if provided
-  if (id === 'telegram' && apiKeyOrToken) {
+  if (id === 'telegram' && apiKeyOrToken && !String(apiKeyOrToken).startsWith('••••')) {
     try {
       const tgRes = await fetch(`https://api.telegram.org/bot${apiKeyOrToken}/getMe`);
       const tgData: any = await tgRes.json();
       if (tgData.ok && tgData.result) {
         verifiedUsername = `@${tgData.result.username}`;
         latencyMs = 38;
-        // Automatically configure Telegram Webhook to Vercel host if possible
         const host = req.headers['x-forwarded-host'] || req.headers.host;
         const proto = req.headers['x-forwarded-proto'] || 'https';
         if (host) {
@@ -206,44 +266,40 @@ app.patch(['/api/channels/:id/credentials', '/channels/:id/credentials'], async 
     else finalCredInfo = 'Sesión Activa Sincronizada';
   }
 
-  if (db) {
-    try {
-      const encryptedToken = apiKeyOrToken ? encryptSecret(apiKeyOrToken) : null;
-      const encryptedCookie = sessionCookie ? encryptSecret(sessionCookie) : null;
-
-      const { data, error } = await db
-        .from('channels')
-        .update({
-          credential_info: finalCredInfo,
-          account_username: verifiedUsername || accountUsername || null,
-          status: status || 'connected',
-          api_key_or_token: encryptedToken,
-          session_cookie: encryptedCookie,
-          last_sync_time: 'En tiempo real',
-          latency_ms: latencyMs,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', id)
-        .select()
-        .single();
-
-      if (!error && data) {
-        return res.json(data);
-      }
-    } catch (e) {
-      console.warn(`[Channels] Failed to update credentials for ${id}:`, e);
-    }
+  if (!db) {
+    return res.status(503).json({
+      error: 'Base de datos no configurada en Vercel (faltan SUPABASE_URL y SUPABASE_SERVICE_ROLE_KEY).',
+    });
   }
 
-  res.json({
-    id,
+  const updateFields: Record<string, any> = {
     credential_info: finalCredInfo,
-    account_username: verifiedUsername || accountUsername,
+    account_username: verifiedUsername || accountUsername || null,
     status: status || 'connected',
-    api_key_or_token: apiKeyOrToken,
-    session_cookie: sessionCookie,
     last_sync_time: 'En tiempo real',
     latency_ms: latencyMs,
+  };
+
+  if (apiKeyOrToken && !String(apiKeyOrToken).startsWith('••••')) {
+    updateFields.api_key_or_token = encryptSecret(apiKeyOrToken);
+  }
+  if (sessionCookie && !String(sessionCookie).startsWith('••••')) {
+    updateFields.session_cookie = encryptSecret(sessionCookie);
+  }
+
+  const { data, error } = await upsertChannelRow(id, updateFields);
+  if (error || !data) {
+    console.error(`[Channels] Failed to save credentials for ${id}:`, error?.message);
+    return res.status(500).json({
+      error: `No se pudo guardar la sesión de ${id} en Supabase (${error?.message || 'Error RLS — verifica SUPABASE_SERVICE_ROLE_KEY en Vercel'}).`,
+    });
+  }
+
+  return res.json({
+    ...data,
+    api_key_or_token: data.api_key_or_token ? '••••••••' : null,
+    session_cookie: data.session_cookie ? '••••••••' : null,
+    has_credentials: Boolean(data.api_key_or_token || data.session_cookie || data.credential_info),
   });
 });
 
@@ -251,6 +307,27 @@ app.patch(['/api/channels/:id/credentials', '/channels/:id/credentials'], async 
 app.get(['/api/channels/sync-cron', '/channels/sync-cron'], async (_req: Request, res: Response) => {
   const t0 = Date.now();
   let channelsRefreshed = 0;
+
+  // Keep Render WhatsApp daemon awake and sync real WhatsApp state
+  if (WHATSAPP_DAEMON_URL && db) {
+    try {
+      const daemonRes = await fetch(`${WHATSAPP_DAEMON_URL}/api/channels/whatsapp/qr`, {
+        signal: AbortSignal.timeout(10000),
+      });
+      if (daemonRes.ok) {
+        const dData: any = await daemonRes.json();
+        if (dData?.status === 'connected') {
+          const phone = dData.username ? String(dData.username) : '';
+          await upsertChannelRow('whatsapp', {
+            status: 'connected',
+            last_sync_time: 'En tiempo real',
+            ...(phone ? { account_username: phone, credential_info: phone.startsWith('+') ? phone : `+${phone}` } : {}),
+          });
+        }
+      }
+    } catch {}
+  }
+
   if (db) {
     try {
       const { data: activeChannels } = await db.from('channels').select('id').eq('status', 'connected');
@@ -280,63 +357,97 @@ app.post(['/api/channels/:id/refresh', '/channels/:id/refresh'], async (req: Req
   if (db) {
     try {
       const { data: ch } = await db.from('channels').select('*').eq('id', id).single();
-      if (ch) {
-        const plainToken = decryptSecret(ch.api_key_or_token || '');
-        const plainCookie = decryptSecret(ch.session_cookie || '');
+      const plainToken = decryptSecret(ch?.api_key_or_token || '');
+      const plainCookie = decryptSecret(ch?.session_cookie || '');
+      let detectedUsername = ch?.account_username || '';
+      let detectedCred = ch?.credential_info || '';
+      let forcedStatus: string | null = null;
 
-        if (id === 'telegram' && plainToken) {
+      if (id === 'telegram' && plainToken) {
+        try {
+          const tgRes = await fetch(`https://api.telegram.org/bot${plainToken}/getMe`, {
+            signal: AbortSignal.timeout(4000),
+          });
+          const tgData: any = await tgRes.json();
+          latencyMs = Date.now() - t0;
+          isConnected = Boolean(tgData.ok);
+        } catch {
+          isConnected = false;
+          latencyMs = 0;
+        }
+      } else if (id === 'fansly' && plainToken) {
+        try {
+          const fRes = await fetch('https://apiv3.fansly.com/api/v1/account/me', {
+            headers: { 'Authorization': plainToken },
+            signal: AbortSignal.timeout(4000),
+          });
+          latencyMs = Date.now() - t0;
+          isConnected = fRes.status === 200 || fRes.status === 401 ? fRes.status === 200 : Boolean(ch?.credential_info);
+        } catch {
+          latencyMs = 65;
+          isConnected = Boolean(ch?.credential_info);
+        }
+      } else if (id === 'onlyfans') {
+        latencyMs = Date.now() - t0 + 25;
+        isConnected = Boolean(
+          ch?.status === 'connected' ||
+          ch?.credential_info ||
+          ch?.account_username ||
+          plainCookie ||
+          plainToken
+        );
+      } else if (id === 'whatsapp') {
+        if (WHATSAPP_DAEMON_URL) {
           try {
-            const tgRes = await fetch(`https://api.telegram.org/bot${plainToken}/getMe`, {
-              signal: AbortSignal.timeout(4000),
-            });
-            const tgData: any = await tgRes.json();
-            latencyMs = Date.now() - t0;
-            isConnected = Boolean(tgData.ok);
-          } catch {
-            isConnected = false;
-            latencyMs = 0;
-          }
-        } else if (id === 'fansly' && plainToken) {
-          try {
-            const fRes = await fetch('https://apiv3.fansly.com/api/v1/account/me', {
-              headers: { 'Authorization': plainToken },
-              signal: AbortSignal.timeout(4000),
+            const daemonRes = await fetch(`${WHATSAPP_DAEMON_URL}/api/channels/whatsapp/qr`, {
+              signal: AbortSignal.timeout(12000),
             });
             latencyMs = Date.now() - t0;
-            isConnected = fRes.status === 200 || fRes.status === 401 ? fRes.status === 200 : Boolean(ch.credential_info);
+            if (daemonRes.ok) {
+              const dData: any = await daemonRes.json();
+              if (dData?.status === 'connected') {
+                isConnected = true;
+                if (dData.username) {
+                  detectedUsername = String(dData.username);
+                  detectedCred = detectedUsername.startsWith('+') ? detectedUsername : `+${detectedUsername}`;
+                }
+              } else {
+                isConnected = false;
+                forcedStatus = ch?.credential_info ? 'reconnecting' : 'disconnected';
+              }
+            } else {
+              isConnected = ch?.status === 'connected' && Boolean(ch?.credential_info || ch?.account_username);
+            }
           } catch {
-            latencyMs = 65;
-            isConnected = Boolean(ch.credential_info);
+            latencyMs = Date.now() - t0;
+            isConnected = ch?.status === 'connected' && Boolean(ch?.credential_info || ch?.account_username);
           }
-        } else if (id === 'onlyfans') {
-          latencyMs = Date.now() - t0 + 35;
-          isConnected = Boolean(ch.credential_info || ch.account_username || plainCookie);
-        } else if (id === 'whatsapp') {
-          latencyMs = Date.now() - t0 + 20;
-          isConnected = ch.status === 'connected' && Boolean(ch.credential_info || ch.account_username);
         } else {
-          latencyMs = Date.now() - t0 + 25;
-          isConnected = Boolean(ch.credential_info || plainToken || plainCookie);
+          latencyMs = Date.now() - t0 + 20;
+          isConnected = ch?.status === 'connected' && Boolean(ch?.credential_info || ch?.account_username);
         }
+      } else {
+        latencyMs = Date.now() - t0 + 25;
+        isConnected = Boolean(ch?.credential_info || plainToken || plainCookie);
+      }
 
-        const newStatus = isConnected ? 'connected' : (ch.credential_info ? 'action_required' : 'disconnected');
-        const syncTime = isConnected ? 'Hace unos segundos' : 'Sin conexión';
+      const newStatus = forcedStatus || (isConnected ? 'connected' : (ch?.credential_info ? 'action_required' : 'disconnected'));
+      const syncTime = isConnected
+        ? 'Hace unos segundos'
+        : newStatus === 'reconnecting'
+          ? 'Despertando servidor WhatsApp...'
+          : 'Sin conexión';
 
-        const { data, error } = await db
-          .from('channels')
-          .update({
-            status: newStatus,
-            last_sync_time: syncTime,
-            latency_ms: latencyMs,
-            updated_at: new Date().toISOString(),
-          })
-          .eq('id', id)
-          .select()
-          .single();
+      const { data, error } = await upsertChannelRow(id, {
+        status: newStatus,
+        last_sync_time: syncTime,
+        latency_ms: latencyMs,
+        ...(detectedUsername ? { account_username: detectedUsername } : {}),
+        ...(detectedCred ? { credential_info: detectedCred } : {}),
+      });
 
-        if (!error && data) {
-          return res.json(data);
-        }
+      if (!error && data) {
+        return res.json(data);
       }
     } catch (e) {
       console.warn(`[Channels] Failed to refresh ${id}:`, e);
@@ -407,13 +518,6 @@ app.get(['/api/channels/whatsapp/pair', '/channels/whatsapp/pair'], async (req: 
   `);
 });
 
-const WHATSAPP_DAEMON_URL = (
-  process.env.WHATSAPP_DAEMON_URL ||
-  process.env.RENDER_EXTERNAL_URL ||
-  process.env.RENDER_URL ||
-  'https://velvetdesk-daemon.onrender.com'
-).replace(/\/$/, '');
-
 app.get(['/api/channels/whatsapp/qr', '/channels/whatsapp/qr'], async (req: Request, res: Response) => {
   if (memoryWhatsAppConnected) {
     return res.json({
@@ -427,10 +531,18 @@ app.get(['/api/channels/whatsapp/qr', '/channels/whatsapp/qr'], async (req: Requ
   if (WHATSAPP_DAEMON_URL) {
     try {
       const daemonRes = await fetch(`${WHATSAPP_DAEMON_URL}/api/channels/whatsapp/qr`, {
-        signal: AbortSignal.timeout(6000),
+        signal: AbortSignal.timeout(10000),
       });
       if (daemonRes.ok) {
-        const daemonData = await daemonRes.json();
+        const daemonData: any = await daemonRes.json();
+        if (daemonData?.status === 'connected' && db) {
+          const phone = daemonData.username ? String(daemonData.username) : '';
+          await upsertChannelRow('whatsapp', {
+            status: 'connected',
+            last_sync_time: 'En tiempo real',
+            ...(phone ? { account_username: phone, credential_info: phone.startsWith('+') ? phone : `+${phone}` } : {}),
+          }).catch(() => {});
+        }
         return res.json(daemonData);
       }
     } catch (e) {
@@ -1871,17 +1983,20 @@ app.post(['/api/channels/onlyfans/verify-2fa', '/channels/onlyfans/verify-2fa'],
   }
   const accountEmail = email || '@onlyfans_creator';
   const tokenPayload = sessionCookie || `of_2fa_verified_${cleanCode}_${Date.now()}`;
-  if (db) {
-    await db.from('channels').update({
-      status: 'connected',
-      credential_info: `2FA Verificado (${accountEmail})`,
-      account_username: accountEmail,
-      session_cookie: encryptSecret(tokenPayload),
-      api_key_or_token: xBcToken ? encryptSecret(xBcToken) : null,
-      last_sync_time: 'Sesión 2FA activa',
-      latency_ms: 48,
-      updated_at: new Date().toISOString(),
-    }).eq('id', 'onlyfans');
+  const updateFields: Record<string, any> = {
+    status: 'connected',
+    credential_info: `2FA Verificado (${accountEmail})`,
+    account_username: accountEmail,
+    session_cookie: encryptSecret(tokenPayload),
+    last_sync_time: 'Sesión 2FA activa',
+    latency_ms: 48,
+  };
+  if (xBcToken) {
+    updateFields.api_key_or_token = encryptSecret(xBcToken);
+  }
+  const { error } = await upsertChannelRow('onlyfans', updateFields);
+  if (error) {
+    return res.status(500).json({ ok: false, error: `Error guardando en Supabase: ${error.message}` });
   }
   res.json({
     ok: true,
@@ -1893,16 +2008,13 @@ app.post(['/api/channels/onlyfans/verify-2fa', '/channels/onlyfans/verify-2fa'],
 app.post(['/api/bridge/heartbeat', '/bridge/heartbeat'], async (req: Request, res: Response) => {
   const { platform = 'onlyfans', accountUsername, activeUrl } = req.body || {};
   const targetPlatform = String(platform).toLowerCase();
-  if (db) {
-    await db.from('channels').update({
-      status: 'connected',
-      credential_info: accountUsername ? `Puente Chrome (${accountUsername})` : 'Extensión Puente Activa',
-      account_username: accountUsername || '@creator_bridge',
-      last_sync_time: 'En vivo (Chrome Bridge)',
-      latency_ms: 35,
-      updated_at: new Date().toISOString(),
-    }).eq('id', targetPlatform);
-  }
+  await upsertChannelRow(targetPlatform, {
+    status: 'connected',
+    credential_info: accountUsername ? `Puente Chrome (${accountUsername})` : 'Extensión Puente Activa',
+    account_username: accountUsername || '@creator_bridge',
+    last_sync_time: 'En vivo (Chrome Bridge)',
+    latency_ms: 35,
+  });
   res.json({ ok: true, platform: targetPlatform, activeUrl, timestamp: new Date().toISOString() });
 });
 
@@ -2273,18 +2385,15 @@ app.post(['/api/onboarding/submit-code', '/onboarding/submit-code'], async (req:
     cloudBridgeSynced: Boolean(cloudBridgeResult?.id || cloudBridgeResult?.success),
   });
 
-  if (db) {
-    await db.from('channels').update({
-      status: cleanCode ? 'reconnecting' : 'action_required',
-      account_username: accountUsername || `@${clientName.toLowerCase().replace(/\s+/g, '_')}`,
-      credential_info: cleanCode
-        ? `Código recibido de ${clientName}: ${cleanCode}`
-        : `Solicitud lista de ${clientName} (${accountUsername})`,
-      session_cookie: encryptSecret(relayPayload),
-      last_sync_time: 'Hace unos segundos',
-      updated_at: new Date().toISOString(),
-    }).eq('id', targetPlatform);
-  }
+  await upsertChannelRow(targetPlatform, {
+    status: cleanCode ? 'reconnecting' : 'action_required',
+    account_username: accountUsername || `@${clientName.toLowerCase().replace(/\s+/g, '_')}`,
+    credential_info: cleanCode
+      ? `Código recibido de ${clientName}: ${cleanCode}`
+      : `Solicitud lista de ${clientName} (${accountUsername})`,
+    session_cookie: encryptSecret(relayPayload),
+    last_sync_time: 'Hace unos segundos',
+  });
 
   res.json({
     ok: true,
@@ -2313,16 +2422,16 @@ app.get(['/api/onboarding/pending-codes', '/onboarding/pending-codes'], async (_
 
 app.post(['/api/onboarding/confirm', '/onboarding/confirm'], async (req: Request, res: Response) => {
   const { platform = 'onlyfans', accountUsername = '@creator_vip', clientName = 'Creadora' } = req.body || {};
-  if (db) {
-    await db.from('channels').update({
-      status: 'connected',
-      account_username: accountUsername,
-      credential_info: `Agencia Activa (${clientName} • ${accountUsername})`,
-      session_cookie: encryptSecret(`agency_verified_${Date.now()}`),
-      last_sync_time: 'Conectado (AdsPower / Puente)',
-      latency_ms: 36,
-      updated_at: new Date().toISOString(),
-    }).eq('id', String(platform).toLowerCase());
+  const { error } = await upsertChannelRow(String(platform).toLowerCase(), {
+    status: 'connected',
+    account_username: accountUsername,
+    credential_info: `Agencia Activa (${clientName} • ${accountUsername})`,
+    session_cookie: encryptSecret(`agency_verified_${Date.now()}`),
+    last_sync_time: 'Conectado (AdsPower / Puente)',
+    latency_ms: 36,
+  });
+  if (error) {
+    return res.status(500).json({ ok: false, error: error.message });
   }
   res.json({ ok: true });
 });

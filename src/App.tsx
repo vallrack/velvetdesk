@@ -531,9 +531,14 @@ export default function App() {
     credentials: { credentialInfo: string; accountUsername?: string; status: 'connected' | 'disconnected'; apiKeyOrToken?: string; sessionCookie?: string }
   ) => {
     setChannels(prev => prev.map(c => c.id === channelId ? {
-      ...c, ...credentials, lastSyncTime: 'Conectando...', updated_at: new Date().toISOString(),
+      ...c, ...credentials, lastSyncTime: credentials.status === 'connected' ? 'Sincronizando...' : 'Desconectado',
     } : c));
-    await api.updateChannelCredentials(channelId, credentials).catch(console.error);
+    try {
+      await api.updateChannelCredentials(channelId, credentials);
+    } catch (err: any) {
+      console.error('[App] Failed to save channel credentials:', err);
+      alert(`No se pudo guardar el canal ${channelId} en el servidor: ${err?.message || 'Error de conexión'}`);
+    }
     const updatedChannels = await api.fetchChannels();
     setChannels(updatedChannels);
   }, []);

@@ -32,7 +32,112 @@ let isStarting = false;
 let isPairingCodeActive = false;
 let pairingCodeTimer: NodeJS.Timeout | null = null;
 let reconnectAttempts = 0;
-const MAX_RECONNECT_ATTEMPTS = 5;
+const MAX_RECONNECT_ATTEMPTS = 10;
+
+const WA_BUCKET = 'wa_session';
+const WA_BUNDLE_OBJECT = 'session-bundle.json';
+let bucketReady = false;
+let backupTimer: NodeJS.Timeout | null = null;
+
+async function ensureWaBucket(db: DB): Promise<boolean> {
+  if (!db) return false;
+  if (bucketReady) return true;
+  try {
+    const { data, error } = await db.storage.getBucket(WA_BUCKET);
+    if (!error && data) {
+      bucketReady = true;
+      return true;
+    }
+    const { error: createErr } = await db.storage.createBucket(WA_BUCKET, { public: false });
+    if (!createErr || createErr.message?.toLowerCase().includes('already exists')) {
+      bucketReady = true;
+      return true;
+    }
+  } catch (e: any) {
+    console.warn('[WhatsApp] Bucket check warning:', e?.message);
+  }
+  return false;
+}
+
+async function restoreSessionFromSupabase(db: DB): Promise<boolean> {
+  if (!db) return false;
+  try {
+    const ready = await ensureWaBucket(db);
+    if (!ready) return false;
+
+    const { data, error } = await db.storage.from(WA_BUCKET).download(WA_BUNDLE_OBJECT);
+    if (error || !data) return false;
+
+    const text = await data.text();
+    const bundle = JSON.parse(text) as Record<string, string>;
+    if (!bundle || !bundle['creds.json']) return false;
+
+    if (!fs.existsSync(SESSION_PATH)) {
+      fs.mkdirSync(SESSION_PATH, { recursive: true });
+    }
+
+    for (const [fileName, b64] of Object.entries(bundle)) {
+      const safeName = path.basename(fileName);
+      if (!safeName) continue;
+      fs.writeFileSync(path.join(SESSION_PATH, safeName), Buffer.from(b64, 'base64'));
+    }
+    console.log(`[WhatsApp] Restored ${Object.keys(bundle).length} session files from Supabase Storage ✅`);
+    return true;
+  } catch (e: any) {
+    console.warn('[WhatsApp] Session restore from Supabase skipped:', e?.message);
+    return false;
+  }
+}
+
+async function backupSessionToSupabase(db: DB): Promise<void> {
+  if (!db) return;
+  try {
+    const credsPath = path.join(SESSION_PATH, 'creds.json');
+    if (!fs.existsSync(credsPath)) return;
+
+    const ready = await ensureWaBucket(db);
+    if (!ready) return;
+
+    const files = fs.readdirSync(SESSION_PATH);
+    const bundle: Record<string, string> = {};
+    for (const file of files) {
+      const fullPath = path.join(SESSION_PATH, file);
+      try {
+        if (fs.statSync(fullPath).isFile()) {
+          bundle[file] = fs.readFileSync(fullPath).toString('base64');
+        }
+      } catch {}
+    }
+    if (!bundle['creds.json']) return;
+
+    const payload = Buffer.from(JSON.stringify(bundle), 'utf8');
+    const { error } = await db.storage.from(WA_BUCKET).upload(WA_BUNDLE_OBJECT, payload, {
+      contentType: 'application/json',
+      upsert: true,
+    });
+    if (error) {
+      console.warn('[WhatsApp] Session backup upload warning:', error.message);
+    }
+  } catch (e: any) {
+    console.warn('[WhatsApp] Session backup warning:', e?.message);
+  }
+}
+
+function scheduleSessionBackup(db: DB) {
+  if (!db) return;
+  if (backupTimer) clearTimeout(backupTimer);
+  backupTimer = setTimeout(() => {
+    backupTimer = null;
+    backupSessionToSupabase(db).catch(() => {});
+  }, 2500);
+}
+
+async function deleteSessionFromSupabase(db?: DB): Promise<void> {
+  if (!db) return;
+  try {
+    await db.storage.from(WA_BUCKET).remove([WA_BUNDLE_OBJECT]);
+  } catch {}
+}
 
 export function getWhatsAppQR(): string | null {
   return currentQR;
@@ -70,6 +175,36 @@ export async function requestWhatsAppPairingCode(phoneNumber: string): Promise<s
   return code;
 }
 
+async function updateWhatsAppChannel(db: DB | undefined, fields: Record<string, any>) {
+  if (!db) return;
+  try {
+    const payload = { ...fields, updated_at: new Date().toISOString() };
+    const { data, error } = await db
+      .from('channels')
+      .update(payload)
+      .eq('id', 'whatsapp')
+      .select('id');
+    if (error) {
+      console.warn('[WhatsApp] DB channel update warning:', error.message);
+      return;
+    }
+    if (!data || data.length === 0) {
+      await db.from('channels').upsert({
+        id: 'whatsapp',
+        name: 'WhatsApp',
+        icon_name: 'MessageCircle',
+        color: '#25d366',
+        bg_color: 'rgba(37,211,102,0.15)',
+        sync_type: 'Baileys Multi-Device (QR)',
+        auth_method: 'qr_code',
+        ...payload,
+      });
+    }
+  } catch (err: any) {
+    console.warn('[WhatsApp] DB update error:', err?.message);
+  }
+}
+
 export async function startWhatsAppBot(db: DB, forceFresh = false) {
   if (isConnected && sock) {
     console.log('[WhatsApp] Already connected.');
@@ -87,32 +222,36 @@ export async function startWhatsAppBot(db: DB, forceFresh = false) {
   isStarting = true;
 
   console.log(`[WhatsApp] Starting Baileys connection (forceFresh=${forceFresh})...`);
-  try {
-    if (db) {
-      await db.from('channels').update({
-        status: 'reconnecting',
-        last_sync_time: 'Conectando...',
-        updated_at: new Date().toISOString(),
-      }).eq('id', 'whatsapp');
-    }
-  } catch (err: any) {
-    console.warn('[WhatsApp] Supabase status warning:', err.message);
-  }
 
-  // Session directory management
+  // Session directory management & Supabase Storage restore
+  let hasRegisteredSession = false;
   try {
     if (!fs.existsSync(SESSION_PATH)) {
       fs.mkdirSync(SESSION_PATH, { recursive: true });
     }
     const credsFile = path.join(SESSION_PATH, 'creds.json');
     let shouldWipe = forceFresh;
+    if (!shouldWipe && !fs.existsSync(credsFile)) {
+      await restoreSessionFromSupabase(db);
+    }
     if (!shouldWipe && fs.existsSync(credsFile)) {
       try {
         const raw = fs.readFileSync(credsFile, 'utf8');
-        JSON.parse(raw); // Only test if JSON is valid
+        const parsed = JSON.parse(raw);
+        hasRegisteredSession = Boolean(parsed?.registered);
       } catch {
-        console.log('[WhatsApp] Corrupt creds.json found. Wiping for fresh session...');
-        shouldWipe = true;
+        console.log('[WhatsApp] Corrupt creds.json found. Attempting Supabase restore...');
+        const restored = await restoreSessionFromSupabase(db);
+        if (!restored) {
+          shouldWipe = true;
+        } else {
+          try {
+            const parsed = JSON.parse(fs.readFileSync(credsFile, 'utf8'));
+            hasRegisteredSession = Boolean(parsed?.registered);
+          } catch {
+            shouldWipe = true;
+          }
+        }
       }
     }
     if (shouldWipe) {
@@ -123,9 +262,21 @@ export async function startWhatsAppBot(db: DB, forceFresh = false) {
       fs.rmSync(SESSION_PATH, { recursive: true, force: true });
       fs.mkdirSync(SESSION_PATH, { recursive: true });
       currentQR = null;
+      hasRegisteredSession = false;
+      if (forceFresh) {
+        await deleteSessionFromSupabase(db);
+      }
     }
   } catch (err: any) {
     console.error('[WhatsApp] Pre-auth cleanup warning:', err.message);
+  }
+
+  // Only mark as reconnecting in DB if we actually have a registered session to restore
+  if (hasRegisteredSession) {
+    await updateWhatsAppChannel(db, {
+      status: 'reconnecting',
+      last_sync_time: 'Reconectando sesión...',
+    });
   }
 
   let state: any;
@@ -185,11 +336,10 @@ export async function startWhatsAppBot(db: DB, forceFresh = false) {
       console.log('[WhatsApp] QR Code ready — scan it in the app');
       if (db) {
         QRCode.toDataURL(qr).then((dataUrl) => {
-          db.from('channels').update({
+          updateWhatsAppChannel(db, {
             api_key_or_token: dataUrl,
             last_sync_time: 'Baileys Live QR',
-            updated_at: new Date().toISOString(),
-          }).eq('id', 'whatsapp').then(() => {}, () => {});
+          });
         }).catch(() => {});
       }
     }
@@ -202,11 +352,14 @@ export async function startWhatsAppBot(db: DB, forceFresh = false) {
       sock = null; // Clean reference so reconnect can create fresh socket
       const code = (lastDisconnect?.error as any)?.output?.statusCode;
       const isLoggedOut = code === DisconnectReason.loggedOut || code === 401 || code === 403;
-      const shouldReconnect = !isLoggedOut && reconnectAttempts < MAX_RECONNECT_ATTEMPTS;
+      const isRestartRequired = code === DisconnectReason.restartRequired || code === 515;
+      const isConnectionReplaced = code === DisconnectReason.connectionReplaced || code === 440;
+      const shouldReconnect = !isLoggedOut && !isConnectionReplaced && (isRestartRequired || reconnectAttempts < MAX_RECONNECT_ATTEMPTS);
+
       console.log(`[WhatsApp] Connection closed. Code: ${code} | Attempt: ${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS} | Reconnecting: ${shouldReconnect}`);
 
       if (isLoggedOut) {
-        console.log('[WhatsApp] Session unlinked/logged out. Wiping residual session files from disk...');
+        console.log('[WhatsApp] Session unlinked/logged out. Wiping residual session files from disk and Supabase...');
         reconnectAttempts = 0;
         try {
           if (fs.existsSync(SESSION_PATH)) {
@@ -214,21 +367,57 @@ export async function startWhatsAppBot(db: DB, forceFresh = false) {
             fs.mkdirSync(SESSION_PATH, { recursive: true });
           }
         } catch {}
+        await deleteSessionFromSupabase(db);
+        await updateWhatsAppChannel(db, {
+          status: 'disconnected',
+          account_username: null,
+          credential_info: 'No conectado',
+          api_key_or_token: null,
+          last_sync_time: 'Sesión cerrada en WhatsApp',
+        });
+        return;
       }
 
-      await db.from('channels').update({
-        status: shouldReconnect ? 'reconnecting' : 'disconnected',
-        api_key_or_token: null,
-        updated_at: new Date().toISOString(),
-      }).eq('id', 'whatsapp');
+      if (isConnectionReplaced) {
+        console.warn('[WhatsApp] Session replaced by another active connection (440). Pausing auto-reconnect to prevent conflict loop.');
+        reconnectAttempts = 0;
+        await updateWhatsAppChannel(db, {
+          status: 'action_required',
+          api_key_or_token: null,
+          last_sync_time: 'Conflicto de sesión (otra instancia activa)',
+        });
+        return;
+      }
+
+      if (isRestartRequired) {
+        // 515 occurs normally right after scanning QR or pairing code
+        await backupSessionToSupabase(db);
+        await updateWhatsAppChannel(db, {
+          status: 'reconnecting',
+          api_key_or_token: null,
+          last_sync_time: 'Finalizando vinculación...',
+        });
+        setTimeout(() => startWhatsAppBot(db), 1500);
+        return;
+      }
 
       if (shouldReconnect) {
         reconnectAttempts++;
-        const delay = Math.min(5000 * reconnectAttempts, 30000); // backoff: 5s, 10s, 15s...
+        const delay = Math.min(5000 * reconnectAttempts, 30000);
+        await updateWhatsAppChannel(db, {
+          status: 'reconnecting',
+          api_key_or_token: null,
+          last_sync_time: `Reconectando (${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})...`,
+        });
         setTimeout(() => startWhatsAppBot(db), delay);
-      } else if (!isLoggedOut) {
+      } else {
         console.warn(`[WhatsApp] Max reconnection attempts (${MAX_RECONNECT_ATTEMPTS}) reached. Stopping.`);
         reconnectAttempts = 0;
+        await updateWhatsAppChannel(db, {
+          status: 'action_required',
+          api_key_or_token: null,
+          last_sync_time: 'Sin conexión (pulsa reintentar)',
+        });
       }
     }
 
@@ -240,20 +429,24 @@ export async function startWhatsAppBot(db: DB, forceFresh = false) {
       reconnectAttempts = 0; // Reset counter on successful connection
       console.log('[WhatsApp] Connected ✅');
       const userPhone = sock?.user?.id?.split(':')[0] || '';
-      if (db) {
-        db.from('channels').update({
-          status: 'connected',
-          last_sync_time: 'En tiempo real',
-          account_username: userPhone,
-          credential_info: userPhone ? `+${userPhone}` : 'Conectado',
-          api_key_or_token: null,
-          updated_at: new Date().toISOString(),
-        }).eq('id', 'whatsapp').then(() => {}, () => {});
-      }
+      await backupSessionToSupabase(db);
+      await updateWhatsAppChannel(db, {
+        status: 'connected',
+        last_sync_time: 'En tiempo real',
+        account_username: userPhone,
+        credential_info: userPhone ? `+${userPhone}` : 'Conectado',
+        api_key_or_token: null,
+        latency_ms: 25,
+      });
     }
   });
 
-  sock.ev.on('creds.update', saveCreds);
+  sock.ev.on('creds.update', async () => {
+    try {
+      await saveCreds();
+    } catch {}
+    scheduleSessionBackup(db);
+  });
 
   sock.ev.on('messages.upsert', async ({ messages: newMsgs, type }) => {
     if (type !== 'notify') return;
@@ -416,7 +609,7 @@ export async function disconnectWhatsApp(db?: DB) {
   currentQR = null;
   isStarting = false;
 
-  // Security wipe of wa-session folder on disk
+  // Security wipe of wa-session folder on disk and Supabase Storage
   try {
     if (fs.existsSync(SESSION_PATH)) {
       fs.rmSync(SESSION_PATH, { recursive: true, force: true });
@@ -426,22 +619,16 @@ export async function disconnectWhatsApp(db?: DB) {
   } catch (err: any) {
     console.error('[WhatsApp] Error wiping wa-session folder:', err.message);
   }
+  await deleteSessionFromSupabase(db);
 
   // Update Supabase
-  if (db) {
-    try {
-      await db.from('channels').update({
-        status: 'disconnected',
-        account_username: null,
-        credential_info: 'No conectado',
-        api_key_or_token: null,
-        last_sync_time: 'Desconectado',
-        updated_at: new Date().toISOString(),
-      }).eq('id', 'whatsapp');
-    } catch (err: any) {
-      console.error('[WhatsApp] DB update on disconnect failed:', err.message);
-    }
-  }
+  await updateWhatsAppChannel(db, {
+    status: 'disconnected',
+    account_username: null,
+    credential_info: 'No conectado',
+    api_key_or_token: null,
+    last_sync_time: 'Desconectado',
+  });
 
   console.log('[WhatsApp] Clean disconnection complete.');
 }

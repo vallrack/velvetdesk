@@ -163,14 +163,10 @@ export async function updateChannelCredentials(
   );
   saveStoredChannels(updated);
 
-  try {
-    await apiFetch(`/channels/${channelId}/credentials`, {
-      method: 'PATCH',
-      body: JSON.stringify(credentials),
-    });
-  } catch (e) {
-    console.warn('[API] updateChannelCredentials fallback:', e);
-  }
+  await apiFetch(`/channels/${channelId}/credentials`, {
+    method: 'PATCH',
+    body: JSON.stringify(credentials),
+  });
 }
 
 export async function refreshChannel(channelId: PlatformId): Promise<void> {
