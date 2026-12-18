@@ -281,7 +281,8 @@ app.patch(['/api/channels/:id/credentials', '/channels/:id/credentials'], async 
   // Real-time verification for Telegram bot token if provided
   if (id === 'telegram' && apiKeyOrToken && !String(apiKeyOrToken).startsWith('••••')) {
     try {
-      const tgRes = await fetch(`https://api.telegram.org/bot${apiKeyOrToken}/getMe`);
+      const cleanToken = String(apiKeyOrToken).trim();
+      const tgRes = await fetch(`https://api.telegram.org/bot${cleanToken}/getMe`);
       const tgData: any = await tgRes.json();
       if (tgData.ok && tgData.result) {
         verifiedUsername = `@${tgData.result.username}`;
@@ -290,7 +291,7 @@ app.patch(['/api/channels/:id/credentials', '/channels/:id/credentials'], async 
         const proto = req.headers['x-forwarded-proto'] || 'https';
         if (host) {
           const webhookUrl = `${proto}://${host}/api/webhooks/telegram`;
-          fetch(`https://api.telegram.org/bot${apiKeyOrToken}/setWebhook?url=${encodeURIComponent(webhookUrl)}`).catch(() => {});
+          await fetch(`https://api.telegram.org/bot${cleanToken}/setWebhook?url=${encodeURIComponent(webhookUrl)}`).catch(() => {});
         }
       }
     } catch (e) {
@@ -411,6 +412,16 @@ app.post(['/api/channels/:id/refresh', '/channels/:id/refresh'], async (req: Req
           const tgData: any = await tgRes.json();
           latencyMs = Date.now() - t0;
           isConnected = Boolean(tgData.ok);
+          if (isConnected) {
+            const host = req.headers['x-forwarded-host'] || req.headers.host;
+            const proto = req.headers['x-forwarded-proto'] || 'https';
+            if (host) {
+              const expectedWebhook = `${proto}://${host}/api/webhooks/telegram`;
+              await fetch(`https://api.telegram.org/bot${plainToken}/setWebhook?url=${encodeURIComponent(expectedWebhook)}`, {
+                signal: AbortSignal.timeout(4000),
+              }).catch(() => {});
+            }
+          }
         } catch {
           isConnected = false;
           latencyMs = 0;
@@ -679,7 +690,10 @@ app.post(['/api/channels/:id/disconnect', '/channels/:id/disconnect'], async (re
       if (id === 'telegram') {
         const { data: ch } = await db.from('channels').select('api_key_or_token').eq('id', 'telegram').single();
         if (ch?.api_key_or_token) {
-          fetch(`https://api.telegram.org/bot${ch.api_key_or_token}/deleteWebhook`).catch(() => {});
+          const plainTgToken = decryptSecret(ch.api_key_or_token);
+          if (plainTgToken) {
+            await fetch(`https://api.telegram.org/bot${plainTgToken}/deleteWebhook`).catch(() => {});
+          }
         }
       }
 
@@ -793,18 +807,54 @@ app.post(['/api/threads/:id/messages', '/threads/:id/messages'], async (req: Req
           } else if (thread.platform === 'telegram') {
             const { data: tgChannel } = await db.from('channels').select('api_key_or_token').eq('id', 'telegram').single();
             if (tgChannel?.api_key_or_token) {
-              let tgChatTarget: string = thread.fan_handle;
-              const { data: fanData } = await db.from('fans').select('phone_or_username').eq('id', thread.fan_id).single();
-              if (fanData?.phone_or_username) {
-                tgChatTarget = fanData.phone_or_username;
+              let tgChatTarget = '';
+              if (String(thread.id || '').startsWith('tg-')) {
+                tgChatTarget = String(thread.id).replace(/^tg-/, '').trim();
+              }
+              if (!tgChatTarget) {
+                const { data: fanData } = await db.from('fans').select('phone_or_username').eq('id', thread.fan_id).single();
+                if (fanData?.phone_or_username && !String(fanData.phone_or_username).startsWith('@')) {
+                  tgChatTarget = String(fanData.phone_or_username).trim();
+                }
               }
               const plainTgToken = decryptSecret(tgChannel.api_key_or_token);
               if (tgChatTarget && plainTgToken) {
-                await fetch(`https://api.telegram.org/bot${plainTgToken}/sendMessage`, {
+                const host = req.headers['x-forwarded-host'] || req.headers.host;
+                const proto = req.headers['x-forwarded-proto'] || 'https';
+                const origin = host ? `${proto}://${host}` : 'https://velvetdesk.vercel.app';
+                const mediaUrl = msg.media?.url
+                  ? (String(msg.media.url).startsWith('http')
+                      ? msg.media.url
+                      : `${origin}${String(msg.media.url).startsWith('/') ? '' : '/'}${msg.media.url}`)
+                  : null;
+
+                let tgMethod = 'sendMessage';
+                const tgBody: Record<string, any> = { chat_id: tgChatTarget };
+                if (mediaUrl && msg.media?.type === 'video') {
+                  tgMethod = 'sendVideo';
+                  tgBody.video = mediaUrl;
+                  if (msg.text) tgBody.caption = msg.text;
+                } else if (mediaUrl && (msg.media?.type === 'audio' || msg.media?.isVoice)) {
+                  tgMethod = 'sendVoice';
+                  tgBody.voice = mediaUrl;
+                  if (msg.text) tgBody.caption = msg.text;
+                } else if (mediaUrl && msg.media?.type === 'photo') {
+                  tgMethod = 'sendPhoto';
+                  tgBody.photo = mediaUrl;
+                  if (msg.text) tgBody.caption = msg.text;
+                } else {
+                  tgBody.text = msg.text || '';
+                }
+
+                const tgSendRes = await fetch(`https://api.telegram.org/bot${plainTgToken}/${tgMethod}`, {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ chat_id: tgChatTarget, text: msg.text || '' }),
-                }).catch(console.warn);
+                  body: JSON.stringify(tgBody),
+                });
+                const tgSendJson: any = await tgSendRes.json().catch(() => ({}));
+                if (!tgSendJson?.ok) {
+                  console.warn('[Vercel Telegram Outbound Error]:', tgSendJson?.description || tgSendRes.status);
+                }
               }
             }
           }
@@ -965,45 +1015,98 @@ app.post(['/api/webhooks/:platform', '/webhooks/:platform'], async (req: Request
   const platform = String(req.params.platform).toLowerCase();
   const body = req.body || {};
 
+  // Support official Telegram Update format (body.message / body.edited_message)
+  const tgMsg = body.message || body.edited_message || null;
+  const tgFrom = tgMsg?.from || body.from || null;
+  const tgChatId = tgMsg?.chat?.id ?? body.chat?.id ?? (platform === 'telegram' ? tgFrom?.id : undefined);
+
+  const tgFullName = tgFrom
+    ? [tgFrom.first_name, tgFrom.last_name].filter(Boolean).join(' ').trim() || tgFrom.username || ''
+    : '';
+
   // Normalize incoming payload from various platform structures
-  const fanName = body.fanName || body.name || body.from_name || body.from?.first_name || body.sender?.name || 'Fan Anónimo';
-  const fanHandle = body.fanHandle || body.handle || body.username || (body.from?.username ? `@${body.from.username}` : `@${fanName.toLowerCase().replace(/\s+/g, '_')}`);
-  const text = body.text || body.message?.text || body.body || body.content || '';
+  const fanName = body.fanName || body.name || body.from_name || tgFullName || body.sender?.name || 'Fan Anónimo';
+  const fanHandle =
+    body.fanHandle ||
+    body.handle ||
+    body.username ||
+    (tgFrom?.username
+      ? `@${tgFrom.username}`
+      : tgChatId
+        ? `tg_${tgChatId}`
+        : `@${fanName.toLowerCase().replace(/\s+/g, '_')}`);
+
+  const rawText =
+    body.text ||
+    tgMsg?.text ||
+    tgMsg?.caption ||
+    body.body ||
+    body.content ||
+    (tgMsg?.voice ? '[Nota de voz]' : tgMsg?.photo ? '[Foto]' : tgMsg?.video ? '[Video]' : '');
+  const text = rawText === '/start' ? 'Hola! Acabo de iniciar el chat contigo 💕' : rawText;
   const media = body.media || body.attachment || null;
-  const fanAvatar = body.avatar || body.fanAvatar || `https://ui-avatars.com/api/?name=${encodeURIComponent(fanName)}&background=ec4899&color=fff`;
+  const fanAvatar = body.avatar || body.fanAvatar || `https://ui-avatars.com/api/?name=${encodeURIComponent(fanName)}&background=${platform === 'telegram' ? '229ed9' : 'ec4899'}&color=fff`;
   const fanTier = body.tier || body.fanTier || 'curioso';
-  const customChatId = body.chatId || body.chat_id || body.threadId;
+  const customChatId = body.chatId || body.chat_id || body.threadId || (platform === 'telegram' && tgChatId ? `tg-${tgChatId}` : undefined);
+
+  // Ignore non-message Telegram updates (e.g. my_chat_member without text/media)
+  if (platform === 'telegram' && !text && !media && !tgMsg) {
+    return res.json({ ok: true, ignored: true });
+  }
 
   const now = new Date();
   const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
   let chatId = customChatId;
-  let fanId = body.fanId || `fan-${platform}-${Date.now()}`;
+  let fanId = body.fanId || `fan-${platform}-${tgChatId || Date.now()}`;
 
   try {
     if (db) {
-      // 1. Check if thread already exists for this handle and platform
-      const { data: existingThreads } = await db
-        .from('threads')
-        .select('*')
-        .eq('platform', platform)
-        .eq('fan_handle', fanHandle)
-        .limit(1);
+      // Deduplicate Telegram webhook retries by message_id
+      const deterministicMsgId =
+        platform === 'telegram' && tgMsg?.message_id
+          ? `tg-msg-${tgChatId || 'u'}-${tgMsg.message_id}`
+          : `msg-wh-${Date.now()}`;
+
+      if (platform === 'telegram' && tgMsg?.message_id) {
+        const { data: dup } = await db.from('messages').select('id').eq('id', deterministicMsgId).maybeSingle();
+        if (dup) {
+          return res.json({ success: true, deduplicated: true, chatId });
+        }
+      }
+
+      // 1. Check if thread already exists (by deterministic chatId or platform + fan_handle)
+      let existingThreads: any[] | null = null;
+      if (customChatId) {
+        const { data: byId } = await db.from('threads').select('*').eq('id', customChatId).limit(1);
+        if (byId && byId.length > 0) existingThreads = byId;
+      }
+      if (!existingThreads || existingThreads.length === 0) {
+        const { data: byHandle } = await db
+          .from('threads')
+          .select('*')
+          .eq('platform', platform)
+          .eq('fan_handle', fanHandle)
+          .limit(1);
+        existingThreads = byHandle;
+      }
 
       if (existingThreads && existingThreads.length > 0) {
         chatId = existingThreads[0].id;
         fanId = existingThreads[0].fan_id;
-        // Update thread
         await db.from('threads').update({
           last_message: text || '(archivo multimedia)',
           last_message_time: timeStr,
           unread_count: (existingThreads[0].unread_count || 0) + 1,
           is_online: true,
+          updated_at: now.toISOString(),
         }).eq('id', chatId);
+        if (platform === 'telegram' && tgChatId) {
+          await db.from('fans').update({ phone_or_username: String(tgChatId) }).eq('id', fanId);
+        }
       } else {
-        // Create new fan if not exists
         chatId = chatId || `chat-${platform}-${Date.now()}`;
-        const tgNumId = body.from?.id ? String(body.from.id) : (body.message?.chat?.id ? String(body.message.chat.id) : null);
+        const tgNumId = tgChatId ? String(tgChatId) : null;
         await db.from('fans').upsert({
           id: fanId,
           name: fanName,
@@ -1019,7 +1122,6 @@ app.post(['/api/webhooks/:platform', '/webhooks/:platform'], async (req: Request
           phone_or_username: tgNumId || fanHandle,
         });
 
-        // Insert new thread
         await db.from('threads').insert({
           id: chatId,
           fan_id: fanId,
@@ -1038,9 +1140,8 @@ app.post(['/api/webhooks/:platform', '/webhooks/:platform'], async (req: Request
       }
 
       // 2. Insert message into Supabase
-      const messageId = `msg-wh-${Date.now()}`;
       await db.from('messages').insert({
-        id: messageId,
+        id: deterministicMsgId,
         chat_id: chatId,
         sender: 'fan',
         text: text || '',
@@ -1049,8 +1150,13 @@ app.post(['/api/webhooks/:platform', '/webhooks/:platform'], async (req: Request
         media: media || null,
       });
 
+      // Keep channel marked connected on live traffic
+      await upsertChannelRow(platform, {
+        status: 'connected',
+        last_sync_time: 'En tiempo real',
+      });
+
       // 3. Automated AI Bot Reply Trigger (if attended_by === 'bot')
-      const tgChatId = body.message?.chat?.id || body.chat?.id || (platform === 'telegram' ? body.from?.id : undefined);
       if (text && text.trim().length > 0) {
         try {
           const { data: currentThread } = await db.from('threads').select('attended_by').eq('id', chatId).single();
@@ -1069,16 +1175,32 @@ app.post(['/api/webhooks/:platform', '/webhooks/:platform'], async (req: Request
               }
             }
 
-            // Step B: Gemini 1.5 Flash AI generation if no rule triggered
+            // Step B: Gemini AI generation with persona, vault & gateways context
             if (!replyText && ai) {
               try {
-                const sysPrompt = `Eres Velvet, una creadora de contenido exclusiva, dulce, coqueta y seductora. Estás respondiendo a tu fan ${fanName} en ${platform}. Tu tono es cercano, coqueto y picarón (usa palabras como amor, cielo, bombón). Responde brevemente en 1-2 oraciones cortas en español e invita cariñosamente a conocer tu contenido exclusivo o pagar por él.`;
-                const geminiResp = await ai.models.generateContent({
-                  model: 'gemini-1.5-flash',
-                  contents: [{ role: 'user', parts: [{ text: text }] }],
-                  config: { systemInstruction: sysPrompt },
-                });
-                replyText = geminiResp.text?.trim() || null;
+                const [personaRes, vaultRes, gatewaysRes, historyRes] = await Promise.all([
+                  db.from('bot_persona').select('*').eq('id', 1).single(),
+                  db.from('vault_items').select('id, title, type, price'),
+                  db.from('payment_gateways').select('name, type, currency, wallet_or_account, instructions').eq('enabled', true),
+                  db.from('messages').select('sender, text').eq('chat_id', chatId).order('created_at', { ascending: true }).limit(12),
+                ]);
+                const historyStr = (historyRes.data || []).map((m: any) => `${m.sender}: ${m.text}`).join('\n');
+                const sysPrompt = `Eres la creadora de contenido exclusiva en ${platform}. Tono: ${personaRes.data?.tone || 'coqueta, pícara y dulce'}. ${personaRes.data?.custom_system_prompt || ''} Responde al fan ${fanName} de forma natural y breve (1-3 oraciones en español). Catálogo PPV disponible: ${JSON.stringify(vaultRes.data || [])}. Métodos de pago habilitados: ${JSON.stringify(gatewaysRes.data || [])}. Responde solo con el mensaje en texto natural.`;
+                try {
+                  const geminiResp = await ai.models.generateContent({
+                    model: 'gemini-2.5-flash',
+                    contents: [{ role: 'user', parts: [{ text: `Historial:\n${historyStr}\n\nResponde al último mensaje:` }] }],
+                    config: { systemInstruction: sysPrompt, temperature: 0.85 },
+                  });
+                  replyText = geminiResp.text?.trim() || null;
+                } catch {
+                  const fallbackGem = await ai.models.generateContent({
+                    model: 'gemini-1.5-flash',
+                    contents: [{ role: 'user', parts: [{ text: `Historial:\n${historyStr}\n\nResponde al último mensaje:` }] }],
+                    config: { systemInstruction: sysPrompt, temperature: 0.85 },
+                  });
+                  replyText = fallbackGem.text?.trim() || null;
+                }
               } catch (gemErr: any) {
                 console.warn('[Webhook Gemini Warning]', gemErr?.message);
               }
@@ -1104,21 +1226,26 @@ app.post(['/api/webhooks/:platform', '/webhooks/:platform'], async (req: Request
               last_message: replyText,
               last_message_time: botMsgTime,
               unread_count: 0,
+              updated_at: new Date().toISOString(),
             }).eq('id', chatId);
 
-            // Step E: Despacho saliente a Telegram si la petición vino de Telegram Bot
+            // Step E: Despacho saliente a Telegram (await obligatorio en serverless)
             if (platform === 'telegram' && tgChatId) {
               const { data: tgChan } = await db.from('channels').select('api_key_or_token').eq('id', 'telegram').single();
               const plainTgToken = decryptSecret(tgChan?.api_key_or_token || '');
               if (plainTgToken) {
-                fetch(`https://api.telegram.org/bot${plainTgToken}/sendMessage`, {
+                const tgReplyRes = await fetch(`https://api.telegram.org/bot${plainTgToken}/sendMessage`, {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({
                     chat_id: tgChatId,
                     text: replyText,
                   }),
-                }).catch((e) => console.warn('[Telegram Outbound Warning]', e));
+                });
+                const tgReplyData: any = await tgReplyRes.json().catch(() => ({}));
+                if (!tgReplyData?.ok) {
+                  console.warn('[Telegram Outbound Warning]', tgReplyData?.description || tgReplyRes.status);
+                }
               }
             }
           }

@@ -25,36 +25,66 @@ export async function startTelegramBot(token: string, db: DB) {
   }
 
   console.log('[Telegram] Starting bot...');
-  // Ensure no active webhook blocks long-polling (prevents 409 Conflict)
-  await fetch(`https://api.telegram.org/bot${token}/deleteWebhook`).catch(() => {});
-  const bot = new TelegramBot(token, { polling: true });
+  // On cloud hosts like Render, if a Vercel HTTPS webhook is already active,
+  // avoid deleting the webhook / fighting via long-polling (which breaks when Render sleeps).
+  let useWebhookMode = false;
+  if (process.env.RENDER || process.env.TELEGRAM_USE_WEBHOOK === 'true') {
+    try {
+      const infoRes = await fetch(`https://api.telegram.org/bot${token}/getWebhookInfo`);
+      const infoJson: any = await infoRes.json();
+      if (infoJson?.ok && infoJson?.result?.url && String(infoJson.result.url).startsWith('https://')) {
+        useWebhookMode = true;
+        console.log(`[Telegram] Active HTTPS webhook detected (${infoJson.result.url}). Skipping polling to avoid 409 conflict ✅`);
+      }
+    } catch {}
+  }
+
+  if (!useWebhookMode) {
+    // Ensure no active webhook blocks long-polling (prevents 409 Conflict)
+    await fetch(`https://api.telegram.org/bot${token}/deleteWebhook`).catch(() => {});
+  }
+  const bot = new TelegramBot(token, { polling: !useWebhookMode });
   botInstance = bot;
 
   bot.on('message', async (msg: TGMessage) => {
     const chatId = String(msg.chat.id);
-    const text = msg.text || '';
+    const text = msg.text || msg.caption || (msg.voice ? '[Nota de voz]' : msg.photo ? '[Foto]' : msg.video ? '[Video]' : '');
     const fanName = `${msg.from?.first_name || 'Fan'} ${msg.from?.last_name || ''}`.trim();
-    const fanHandle = msg.from?.username ? `@${msg.from.username}` : chatId;
+    const fanHandle = msg.from?.username ? `@${msg.from.username}` : `tg_${chatId}`;
 
     try {
-      // Find or create fan
-      let { data: fan } = await db.from('fans').select('*').eq('phone_or_username', fanHandle).single();
+      // Find or create fan (match either numeric chatId or handle)
+      let { data: fan } = await db
+        .from('fans')
+        .select('*')
+        .eq('platform', 'telegram')
+        .or(`phone_or_username.eq.${chatId},handle.eq.${fanHandle}`)
+        .limit(1)
+        .maybeSingle();
+
       if (!fan) {
         const { data: newFan } = await db.from('fans').insert({
           name: fanName,
           handle: fanHandle,
           avatar: `https://ui-avatars.com/api/?name=${encodeURIComponent(fanName)}&background=229ed9&color=fff`,
           platform: 'telegram',
-          phone_or_username: fanHandle,
+          phone_or_username: chatId,
         }).select().single();
         fan = newFan;
+      } else if (fan.phone_or_username !== chatId) {
+        await db.from('fans').update({ phone_or_username: chatId }).eq('id', fan.id);
       }
 
       // Find or create thread
-      let { data: thread } = await db.from('threads').select('*').eq('fan_id', fan.id).eq('platform', 'telegram').single();
-      if (!thread) {
+      const deterministicThreadId = `tg-${chatId}`;
+      let { data: thread } = await db.from('threads').select('*').eq('id', deterministicThreadId).maybeSingle();
+      if (!thread && fan) {
+        const { data: legacyThread } = await db.from('threads').select('*').eq('fan_id', fan.id).eq('platform', 'telegram').maybeSingle();
+        thread = legacyThread;
+      }
+      if (!thread && fan) {
         const { data: newThread } = await db.from('threads').insert({
-          id: `tg-${chatId}`,
+          id: deterministicThreadId,
           fan_id: fan.id,
           fan_name: fanName,
           fan_handle: fanHandle,
@@ -169,7 +199,7 @@ export async function startTelegramBot(token: string, db: DB) {
 
   // Update channel status
   await db.from('channels').update({ status: 'connected', last_sync_time: 'En tiempo real', updated_at: new Date().toISOString() }).eq('id', 'telegram');
-  console.log('[Telegram] Bot started and polling ✅');
+  console.log(`[Telegram] Bot ready (${useWebhookMode ? 'Webhook mode' : 'Polling mode'}) ✅`);
 }
 
 export function isTelegramConnected(): boolean {
